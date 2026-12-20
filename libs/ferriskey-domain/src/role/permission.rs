@@ -52,6 +52,8 @@ pub enum Permissions {
     // Asking the realm's policy decision point for a decision, as a policy
     // enforcement point does. Grants no right over the policies themselves.
     EvaluateAuthorization = 1 << 29, // 1 << 29
+
+    DeleteUsers = 1 << 30,
 }
 
 impl Permissions {
@@ -61,7 +63,7 @@ impl Permissions {
     /// `name()` is an exhaustive match and will fail to compile until it is
     /// handled, and `every_permission_round_trips` fails until the variant is
     /// listed here and in `from_name`.
-    pub const ALL: [Self; 30] = [
+    pub const ALL: [Self; 31] = [
         Self::CreateClient,
         Self::ManageAuthorization,
         Self::ManageClients,
@@ -92,6 +94,7 @@ impl Permissions {
         Self::ManageOrganizations,
         Self::ViewOrganizations,
         Self::EvaluateAuthorization,
+        Self::DeleteUsers,
     ];
 
     pub fn from_bitfield(bitfield: u64) -> Vec<Self> {
@@ -134,6 +137,7 @@ impl Permissions {
             Self::ManageOrganizations => "manage_organizations".to_string(),
             Self::ViewOrganizations => "view_organizations".to_string(),
             Self::EvaluateAuthorization => "evaluate_authorization".to_string(),
+            Self::DeleteUsers => "delete_users".to_string(),
         }
     }
 
@@ -171,6 +175,15 @@ impl Permissions {
         requested
             .iter()
             .all(|name| Self::from_name(name).is_some_and(|permission| held.contains(&permission)))
+    }
+
+    /// Whether a subject holding `held` may act on an account holding `target`.
+    ///
+    /// Same bound as [`Self::can_grant`], applied to accounts: taking over an
+    /// account through its credentials or profile hands over everything it
+    /// holds, so a subject acts only on accounts holding nothing it lacks.
+    pub fn covers(held: &HashSet<Permissions>, target: &HashSet<Permissions>) -> bool {
+        held.contains(&Self::ManageRealm) || target.is_subset(held)
     }
 
     pub fn to_bitfield(permissions: &[Permissions]) -> u64 {
@@ -211,6 +224,7 @@ impl Permissions {
             "manage_organizations" => Some(Self::ManageOrganizations),
             "view_organizations" => Some(Self::ViewOrganizations),
             "evaluate_authorization" => Some(Self::EvaluateAuthorization),
+            "delete_users" => Some(Self::DeleteUsers),
             _ => None,
         }
     }
@@ -282,6 +296,54 @@ mod tests {
         assert!(Permissions::can_grant(
             &held,
             &["manage_users".to_string(), "manage_realm".to_string()]
+        ));
+    }
+
+    #[test]
+    fn covers_only_accounts_holding_nothing_more() {
+        let held = HashSet::from([Permissions::ManageUsers, Permissions::ViewRoles]);
+
+        assert!(Permissions::covers(&held, &HashSet::new()));
+        assert!(Permissions::covers(
+            &held,
+            &HashSet::from([Permissions::ManageUsers])
+        ));
+        assert!(!Permissions::covers(
+            &held,
+            &HashSet::from([Permissions::ManageRealm])
+        ));
+        assert!(!Permissions::covers(
+            &held,
+            &HashSet::from([Permissions::ManageUsers, Permissions::ManageClients])
+        ));
+    }
+
+    #[test]
+    fn a_delete_only_subject_covers_no_account_holding_another_permission() {
+        let held = HashSet::from([Permissions::ViewUsers, Permissions::DeleteUsers]);
+
+        assert!(Permissions::covers(&held, &HashSet::new()));
+        assert!(Permissions::covers(
+            &held,
+            &HashSet::from([Permissions::ViewUsers])
+        ));
+        assert!(!Permissions::covers(
+            &held,
+            &HashSet::from([Permissions::ManageUsers])
+        ));
+        assert!(!Permissions::covers(
+            &held,
+            &HashSet::from([Permissions::ManageRealm])
+        ));
+    }
+
+    #[test]
+    fn manage_realm_covers_any_account() {
+        let held = HashSet::from([Permissions::ManageRealm]);
+
+        assert!(Permissions::covers(
+            &held,
+            &HashSet::from([Permissions::ManageRealm, Permissions::ManageUsers])
         ));
     }
 

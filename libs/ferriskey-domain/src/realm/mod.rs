@@ -8,6 +8,7 @@ use thiserror::Error;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+use crate::authentication::assurance::AcrLoaMap;
 use crate::common::locale::Locale;
 use crate::{generate_timestamp, generate_uuid_v7};
 
@@ -248,6 +249,14 @@ pub struct RealmSetting {
     pub dcr_enabled: bool,
     pub cimd_allowed_hosts: Vec<String>,
     pub allowed_resources: Vec<String>,
+    pub account_chooser_enabled: bool,
+    pub account_chooser_show_email: bool,
+    /// Whether every client of the realm must push its authorization
+    /// requests (RFC 9126 §5).
+    pub require_pushed_authorization_requests: bool,
+    pub require_client_certificate_authentication: bool,
+    pub require_certificate_bound_access_tokens: bool,
+    pub acr_loa_map: AcrLoaMap,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -298,6 +307,12 @@ impl RealmSetting {
             dcr_enabled: false,
             cimd_allowed_hosts: Vec::new(),
             allowed_resources: Vec::new(),
+            account_chooser_enabled: false,
+            account_chooser_show_email: false,
+            require_pushed_authorization_requests: false,
+            require_client_certificate_authentication: false,
+            require_certificate_bound_access_tokens: false,
+            acr_loa_map: AcrLoaMap::default(),
         }
     }
 }

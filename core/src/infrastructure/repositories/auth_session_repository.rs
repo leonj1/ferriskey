@@ -7,6 +7,7 @@ use tracing::error;
 use uuid::Uuid;
 
 use crate::domain::authentication::{
+    assurance::VerifiedFactor,
     entities::{AuthProtocol, AuthSession, AuthenticationError, WebAuthnChallenge},
     ports::AuthSessionRepository,
     value_objects::CodeChallengeMethod,
@@ -70,6 +71,13 @@ impl TryFrom<crate::entity::auth_sessions::Model> for AuthSession {
             prompt_consent: model.prompt_consent,
             issuer: model.issuer,
             resource: model.resource,
+            max_age: model.max_age,
+            acr_values: model.acr_values,
+            acr_essential: model.acr_essential,
+            verified_factors: serde_json::from_value(model.verified_factors).unwrap_or_else(|e| {
+                error!(auth_session_id = %model.id, error = %e, "Ignoring unreadable verified factors");
+                Vec::new()
+            }),
         })
     }
 }
@@ -86,6 +94,29 @@ impl PostgresAuthSessionRepository {
 }
 
 impl AuthSessionRepository for PostgresAuthSessionRepository {
+    async fn delete_expired(
+        &self,
+        before: chrono::DateTime<Utc>,
+        limit: u64,
+    ) -> Result<u64, AuthenticationError> {
+        let oldest = sea_orm::sea_query::Query::select()
+            .column(crate::entity::auth_sessions::Column::Id)
+            .from(crate::entity::auth_sessions::Entity)
+            .and_where(crate::entity::auth_sessions::Column::ExpiresAt.lt(before.naive_utc()))
+            .limit(limit)
+            .to_owned();
+        let result = crate::entity::auth_sessions::Entity::delete_many()
+            .filter(crate::entity::auth_sessions::Column::Id.in_subquery(oldest))
+            .exec(&self.db)
+            .await
+            .map_err(|e| {
+                error!("Error deleting expired auth sessions: {:?}", e);
+                AuthenticationError::InternalServerError
+            })?;
+
+        Ok(result.rows_affected)
+    }
+
     async fn create(&self, session: &AuthSession) -> Result<AuthSession, AuthenticationError> {
         let code_challenge_method = session
             .code_challenge_method
@@ -119,6 +150,15 @@ impl AuthSessionRepository for PostgresAuthSessionRepository {
             reauth_session_id: Set(session.reauth_session_id),
             issuer: Set(session.issuer.clone()),
             resource: Set(session.resource.clone()),
+            max_age: Set(session.max_age),
+            acr_values: Set(session.acr_values.clone()),
+            acr_essential: Set(session.acr_essential),
+            verified_factors: Set(serde_json::to_value(&session.verified_factors).map_err(
+                |e| {
+                    error!("Error serializing verified factors: {:?}", e);
+                    AuthenticationError::InternalServerError
+                },
+            )?),
         };
 
         let t = model
@@ -485,6 +525,39 @@ impl AuthSessionRepository for PostgresAuthSessionRepository {
         Ok(())
     }
 
+    async fn record_verified_factor(
+        &self,
+        session_code: Uuid,
+        factor: VerifiedFactor,
+    ) -> Result<(), AuthenticationError> {
+        let entry = serde_json::to_value([factor]).map_err(|e| {
+            error!("Error serializing a verified factor: {:?}", e);
+            AuthenticationError::InternalServerError
+        })?;
+
+        let result = crate::entity::auth_sessions::Entity::update_many()
+            .col_expr(
+                crate::entity::auth_sessions::Column::VerifiedFactors,
+                Expr::cust_with_values("verified_factors || $1::jsonb", [entry]),
+            )
+            .filter(crate::entity::auth_sessions::Column::Id.eq(session_code))
+            .exec(&self.db)
+            .await
+            .map_err(|e| {
+                error!(
+                    "Error recording a verified factor on an auth session: {:?}",
+                    e
+                );
+                AuthenticationError::Invalid
+            })?;
+
+        if result.rows_affected == 0 {
+            return Err(AuthenticationError::NotFound);
+        }
+
+        Ok(())
+    }
+
     async fn set_remember_me(
         &self,
         session_code: Uuid,
@@ -685,6 +758,9 @@ mod tests {
             prompt_consent: false,
             issuer: None,
             resource: None,
+            max_age: None,
+            acr_values: None,
+            acr_essential: false,
         })
     }
 

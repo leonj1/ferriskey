@@ -1,12 +1,15 @@
 import type { AxiosInstance } from 'axios'
 import axios from 'axios'
-import { useEffect, useMemo, useState } from 'react'
+import { lazy, Suspense, useEffect, useMemo, useState, type ReactNode } from 'react'
+import { useTranslation } from 'react-i18next'
 import { Navigate, Route, Routes, useLocation, useNavigate } from 'react-router'
 import { fetcher } from './api'
 import { createApiClient } from './api/api.client'
 import { TanstackQueryApiClient } from './api/api.tanstack'
 import { useGetConfig } from './api/config.api'
 import './App.css'
+import { PageLoadFailed } from './components/page-load-failed'
+import { RouteErrorBoundary } from './components/route-error-boundary'
 import { useTheme } from './components/theme-provider'
 import { Toaster } from './components/ui/sonner'
 import { BasicSpinner } from './components/ui/spinner'
@@ -14,8 +17,27 @@ import { useAuth } from './hooks/use-auth'
 import { useConfig } from './hooks/use-config'
 import { useLocaleSync } from './hooks/use-locale'
 import { authStore } from './store/auth.store'
-import PageAuthentication from './pages/authentication/page-authentication'
-import IamApp from './iam-app'
+
+const PageAuthentication = lazy(() => import('./pages/authentication/page-authentication'))
+const IamApp = lazy(() => import('./iam-app'))
+
+function RouteFallback() {
+  return (
+    <div className='h-screen flex items-center justify-center text-gray-500'>
+      <BasicSpinner />
+    </div>
+  )
+}
+
+function LazyRoute({ children }: { children: ReactNode }) {
+  const { pathname } = useLocation()
+
+  return (
+    <RouteErrorBoundary resetKey={pathname} fallback={<PageLoadFailed className='h-screen' />}>
+      <Suspense fallback={<RouteFallback />}>{children}</Suspense>
+    </RouteErrorBoundary>
+  )
+}
 
 declare global {
   interface Window {
@@ -133,6 +155,33 @@ function isUnresolvedApiUrl(value: unknown) {
   return trimmed.length === 0 || trimmed.includes('${')
 }
 
+/**
+ * Reads `api_url` from the runtime JSON file at `path`, or returns null.
+ * The request and body read are aborted after 3 seconds so a stalled
+ * response cannot block startup.
+ *
+ * nginx serves index.html with a 200 for missing files, so a missing runtime
+ * file only shows up as a JSON parse failure or a missing api_url.
+ */
+async function fetchRuntimeApiUrl(path: string) {
+  const controller = new AbortController()
+  const timeoutId = window.setTimeout(() => controller.abort(), 3000)
+
+  try {
+    const response = await fetch(path, { signal: controller.signal })
+    if (!response.ok) {
+      return null
+    }
+
+    const result = await response.json()
+    return typeof result?.api_url === 'string' ? result.api_url.trim() : null
+  } catch {
+    return null
+  } finally {
+    window.clearTimeout(timeoutId)
+  }
+}
+
 function realmFromPath(pathname: string): string {
   const match = pathname.match(/^\/realms\/([^/]+)/)
   return match?.[1] ?? 'master'
@@ -146,12 +195,13 @@ function App() {
       let uri = import.meta.env.VITE_API_URL?.trim()
 
       if (isUnresolvedApiUrl(uri)) {
-        try {
-          const data = await fetch('/config.json')
-          const result = await data.json()
-          uri = typeof result?.api_url === 'string' ? result.api_url.trim() : ''
-        } catch {
-          uri = ''
+        uri = (await fetchRuntimeApiUrl('/runtime.json')) ?? ''
+
+        // Temporary fallback for deployments that still mount their own
+        // /config.json. That name is blocked by OWASP CRS >= 4.16 (rule 930130),
+        // hence the move to /runtime.json (#1839).
+        if (isUnresolvedApiUrl(uri)) {
+          uri = (await fetchRuntimeApiUrl('/config.json')) ?? ''
         }
       }
 
@@ -171,7 +221,7 @@ function App() {
         withCredentials: true,
       })
       window.api = api
-      window.tanstackApi = new TanstackQueryApiClient(api)
+      window.tanstackApi = new TanstackQueryApiClient(api, { consumeQuerySignal: true })
       window.apiUrl = apiUrl
       window.axios = axiosClient
 
@@ -200,6 +250,7 @@ function AppRoutes() {
   const { isAuthenticated, isLoading } = useAuth()
   const { setConfig } = useConfig()
   const { theme } = useTheme()
+  const { t } = useTranslation()
   const { data: responseConfig } = useGetConfig()
 
   const currentRealm = useMemo(() => realmFromPath(pathname), [pathname])
@@ -238,6 +289,7 @@ function AppRoutes() {
       authenticateRoute &&
       !pathname.includes('/callback') &&
       !pathname.includes('/required-action') &&
+      !pathname.includes('/reset-password') &&
       !pathname.includes('/device')
     ) {
       navigate(`/realms/${currentRealm}/overview`, { replace: true })
@@ -248,8 +300,22 @@ function AppRoutes() {
     <>
       <Routes>
         <Route path='realms/:realm_name'>
-          <Route path='authentication/*' element={<PageAuthentication />} />
-          <Route path='*' element={<IamApp />} />
+          <Route
+            path='authentication/*'
+            element={
+              <LazyRoute>
+                <PageAuthentication />
+              </LazyRoute>
+            }
+          />
+          <Route
+            path='*'
+            element={
+              <LazyRoute>
+                <IamApp />
+              </LazyRoute>
+            }
+          />
         </Route>
 
         <Route
@@ -291,7 +357,7 @@ function AppRoutes() {
           }
         />
       </Routes>
-      <Toaster richColors theme={theme as 'light' | 'dark' | 'system'} />
+      <Toaster richColors containerAriaLabel={t('toaster.label')} theme={theme as 'light' | 'dark' | 'system'} />
     </>
   )
 }

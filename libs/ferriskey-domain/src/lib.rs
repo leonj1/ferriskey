@@ -4,10 +4,12 @@ use uuid::{NoContext, Timestamp, Uuid};
 
 pub mod auth;
 pub mod authentication;
+pub mod certificate;
 pub mod client;
 pub mod common;
 pub mod credential;
 pub mod crypto;
+pub mod device_session;
 pub mod elevation;
 pub mod maintenance;
 pub mod realm;

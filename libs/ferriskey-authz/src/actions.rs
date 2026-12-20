@@ -87,6 +87,7 @@ pub const PORTAL_LAYOUT_READ: ActionId = ActionId::new("portal_layout:read");
 pub const PORTAL_LAYOUT_UPDATE: ActionId = ActionId::new("portal_layout:update");
 pub const PORTAL_THEME_ACTIVATE: ActionId = ActionId::new("portal_theme:activate");
 pub const PORTAL_THEME_CREATE: ActionId = ActionId::new("portal_theme:create");
+pub const PORTAL_THEME_DEACTIVATE: ActionId = ActionId::new("portal_theme:deactivate");
 pub const PORTAL_THEME_DELETE: ActionId = ActionId::new("portal_theme:delete");
 pub const PORTAL_THEME_LIST: ActionId = ActionId::new("portal_theme:list");
 pub const PORTAL_THEME_READ: ActionId = ActionId::new("portal_theme:read");
@@ -96,6 +97,8 @@ pub const PROTOCOL_MAPPER_DELETE: ActionId = ActionId::new("protocol_mapper:dele
 pub const PROTOCOL_MAPPER_UPDATE: ActionId = ActionId::new("protocol_mapper:update");
 pub const REALM_CREATE: ActionId = ActionId::new("realm:create");
 pub const REALM_DELETE: ActionId = ActionId::new("realm:delete");
+pub const REALM_EXPORT: ActionId = ActionId::new("realm:export");
+pub const REALM_IMPORT: ActionId = ActionId::new("realm:import");
 pub const REALM_READ: ActionId = ActionId::new("realm:read");
 pub const REALM_UPDATE: ActionId = ActionId::new("realm:update");
 pub const ROLE_CREATE: ActionId = ActionId::new("role:create");
@@ -107,6 +110,9 @@ pub const SCOPE_MAPPING_READ: ActionId = ActionId::new("scope_mapping:read");
 pub const SCOPE_MAPPING_UNASSIGN: ActionId = ActionId::new("scope_mapping:unassign");
 pub const SECURITY_EVENT_READ: ActionId = ActionId::new("security_event:read");
 pub const SECURITY_EVENT_VERIFY_CHAIN: ActionId = ActionId::new("security_event:verify_chain");
+pub const SIGNING_KEY_LIST: ActionId = ActionId::new("signing_key:list");
+pub const SIGNING_KEY_REVOKE: ActionId = ActionId::new("signing_key:revoke");
+pub const SIGNING_KEY_ROTATE: ActionId = ActionId::new("signing_key:rotate");
 pub const USER_BULK_DELETE: ActionId = ActionId::new("user:bulk_delete");
 pub const USER_CREATE: ActionId = ActionId::new("user:create");
 pub const USER_DELETE: ActionId = ActionId::new("user:delete");
@@ -200,6 +206,7 @@ pub const ALL: &[ActionId] = &[
     PORTAL_LAYOUT_UPDATE,
     PORTAL_THEME_ACTIVATE,
     PORTAL_THEME_CREATE,
+    PORTAL_THEME_DEACTIVATE,
     PORTAL_THEME_DELETE,
     PORTAL_THEME_LIST,
     PORTAL_THEME_READ,
@@ -209,6 +216,8 @@ pub const ALL: &[ActionId] = &[
     PROTOCOL_MAPPER_UPDATE,
     REALM_CREATE,
     REALM_DELETE,
+    REALM_EXPORT,
+    REALM_IMPORT,
     REALM_READ,
     REALM_UPDATE,
     ROLE_CREATE,
@@ -220,6 +229,9 @@ pub const ALL: &[ActionId] = &[
     SCOPE_MAPPING_UNASSIGN,
     SECURITY_EVENT_READ,
     SECURITY_EVENT_VERIFY_CHAIN,
+    SIGNING_KEY_LIST,
+    SIGNING_KEY_REVOKE,
+    SIGNING_KEY_ROTATE,
     USER_BULK_DELETE,
     USER_CREATE,
     USER_DELETE,

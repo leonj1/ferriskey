@@ -1,3 +1,4 @@
+use crate::domain::certificate::ClientCertificate;
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -5,6 +6,9 @@ use webauthn_rs::prelude::{
     DiscoverableAuthentication, PasskeyAuthentication, PasskeyRegistration,
 };
 
+use crate::domain::authentication::assurance::{
+    AcrLoaMap, AcrRequest, FactorUse, LevelOfAssurance, VerifiedFactor, factors_of,
+};
 use crate::domain::authentication::value_objects::CodeChallengeMethod;
 use crate::domain::common::generate_timestamp;
 use crate::domain::jwt::entities::JwtClaim;
@@ -62,6 +66,36 @@ pub struct AuthSession {
     pub prompt_consent: bool,
     pub issuer: Option<String>,
     pub resource: Option<String>,
+    pub max_age: Option<i64>,
+    /// The `acr` values the client asked for, space-separated.
+    pub acr_values: Option<String>,
+    /// Whether the client asked for `acr` as an essential claim: the login
+    /// fails rather than assert a level below it.
+    pub acr_essential: bool,
+    /// The factors answered so far in this login.
+    pub verified_factors: Vec<VerifiedFactor>,
+}
+
+impl AuthSession {
+    pub fn acr_request(&self) -> AcrRequest {
+        AcrRequest::parse(self.acr_values.as_deref())
+    }
+
+    /// The factors `user_id` answered in this login.
+    pub fn factors_of(&self, user_id: Uuid) -> Vec<FactorUse> {
+        factors_of(&self.verified_factors, user_id)
+    }
+
+    /// The level the client asked for that the factors `user_id` answered so
+    /// far do not reach yet.
+    pub fn level_still_owed(&self, user_id: Uuid, map: &AcrLoaMap) -> Option<LevelOfAssurance> {
+        let required = self.acr_request().required_level(map)?;
+        let reached = LevelOfAssurance::of(&self.factors_of(user_id));
+
+        reached
+            .is_none_or(|reached| reached < required)
+            .then_some(required)
+    }
 }
 
 impl RealmOwned for AuthSession {
@@ -91,6 +125,9 @@ pub struct AuthSessionParams {
     pub prompt_consent: bool,
     pub issuer: Option<String>,
     pub resource: Option<String>,
+    pub max_age: Option<i64>,
+    pub acr_values: Option<String>,
+    pub acr_essential: bool,
 }
 
 impl AuthSession {
@@ -125,6 +162,10 @@ impl AuthSession {
             prompt_consent: params.prompt_consent,
             issuer: params.issuer,
             resource: params.resource,
+            max_age: params.max_age.filter(|max_age| *max_age >= 0),
+            acr_values: params.acr_values,
+            acr_essential: params.acr_essential,
+            verified_factors: Vec::new(),
         }
     }
 }
@@ -132,6 +173,7 @@ impl AuthSession {
 pub struct AuthOutput {
     pub login_url: String,
     pub session: AuthSession,
+    pub registration_enabled: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -145,4 +187,90 @@ pub struct AuthorizeRequestInput {
     pub token: String,
     pub realm_name: Option<String>,
     pub usage: TokenUsage,
+    pub client_certificate: Option<ClientCertificate>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::authentication::assurance::AuthenticationFactor;
+
+    fn login(acr_values: Option<&str>) -> AuthSession {
+        AuthSession::new(AuthSessionParams {
+            realm_id: RealmId::default(),
+            client_id: Uuid::new_v4(),
+            protocol: AuthProtocol::OpenIdConnect,
+            redirect_uri: "https://app.example/cb".to_string(),
+            response_type: Some("code".to_string()),
+            scope: Some("openid".to_string()),
+            state: None,
+            nonce: None,
+            user_id: None,
+            code: None,
+            authenticated: false,
+            webauthn_challenge: None,
+            webauthn_challenge_issued_at: None,
+            compass_flow_id: None,
+            code_challenge: None,
+            code_challenge_method: None,
+            prompt_consent: false,
+            issuer: None,
+            resource: None,
+            max_age: None,
+            acr_values: acr_values.map(str::to_string),
+            acr_essential: false,
+        })
+    }
+
+    #[test]
+    fn a_multi_factor_request_is_owed_until_a_second_factor_is_answered() {
+        let user_id = Uuid::new_v4();
+        let mut session = login(Some("2"));
+        let map = AcrLoaMap::default();
+
+        assert_eq!(
+            session.level_still_owed(user_id, &map),
+            Some(LevelOfAssurance::MultiFactor)
+        );
+
+        session
+            .verified_factors
+            .push(VerifiedFactor::now(user_id, AuthenticationFactor::Password));
+        assert_eq!(
+            session.level_still_owed(user_id, &map),
+            Some(LevelOfAssurance::MultiFactor)
+        );
+
+        session
+            .verified_factors
+            .push(VerifiedFactor::now(user_id, AuthenticationFactor::Otp));
+        assert_eq!(session.level_still_owed(user_id, &map), None);
+    }
+
+    #[test]
+    fn a_second_factor_answered_by_another_account_does_not_count() {
+        let user_id = Uuid::new_v4();
+        let mut session = login(Some("2"));
+        session.verified_factors.push(VerifiedFactor::now(
+            Uuid::new_v4(),
+            AuthenticationFactor::HardwareKey,
+        ));
+
+        assert_eq!(
+            session.level_still_owed(user_id, &AcrLoaMap::default()),
+            Some(LevelOfAssurance::MultiFactor)
+        );
+    }
+
+    #[test]
+    fn nothing_is_owed_without_a_request_the_realm_knows() {
+        let user_id = Uuid::new_v4();
+        let map = AcrLoaMap::default();
+
+        assert_eq!(login(None).level_still_owed(user_id, &map), None);
+        assert_eq!(
+            login(Some("urn:example:unknown")).level_still_owed(user_id, &map),
+            None
+        );
+    }
 }

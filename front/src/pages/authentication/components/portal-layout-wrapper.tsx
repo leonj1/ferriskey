@@ -1,6 +1,7 @@
 import type { CSSProperties, FormEvent, MouseEvent, ReactNode } from 'react'
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { useNavigate, useParams } from 'react-router-dom'
+import { useLocation, useNavigate, useParams } from 'react-router-dom'
+import { toast } from 'sonner'
 import {
   useGetActivePortalTheme,
   useGetPortalPageRequirements,
@@ -10,12 +11,31 @@ import { useGetLoginSettings } from '@/api/realm.api'
 import { useSetupOtp } from '@/api/trident.api'
 import type { RouterParams } from '@/routes/router'
 import type { BuilderNode } from '@/lib/builder-core'
-import { generateBreakpointCss, treeToReactNode } from '@/lib/builder-portal'
-import { mergeWithDefaults, themeToCssVars } from '@/lib/portal-theme/theme'
+import {
+  BREAKPOINT_WIDTHS,
+  generateBreakpointCss,
+  treeToReactNode,
+} from '@/lib/builder-portal'
+import { collectRenderedTypes } from '@/lib/builder-portal/rendered-types'
+import type { AccountChooserOptions } from '@/lib/builder-portal/components/account-list-block'
+import {
+  darkPaletteCssVars,
+  mergeWithDefaults,
+  ownSurfaceCss,
+  ownSurfaceTheme,
+  themeToCssVars,
+  withDarkPalette,
+} from '@/lib/portal-theme/theme'
+import { useMediaQuery } from '@/hooks/use-media-query'
 import type { Schemas } from '@/api/api.client'
 import { useDevicePreview } from '@/api/device.api'
 import { toConsentScopeList, useGetConsentRequest } from '@/api/consent.api'
-import { usePortalPageSubmit } from '../hooks/use-portal-page-submit'
+import { authFlowSearch, hasAuthFlowClient } from '@/lib/auth-flow-query'
+import { usePortalDocumentTitle } from '../hooks/use-portal-document-title'
+import {
+  usePortalPageSubmit,
+  type MagicLinkVerifyOptions,
+} from '../hooks/use-portal-page-submit'
 import { usePasskeyAuth } from '../hooks/use-passkey-auth'
 import {
   DeviceVerifyResult,
@@ -24,6 +44,8 @@ import {
 
 // Builder-authored pages have no "remember me" control yet.
 const neverRemember = () => false
+
+const FORM_ERROR_BANNER = ['form_error_banner']
 
 function parseTree(tree: unknown): BuilderNode[] {
   if (Array.isArray(tree)) {
@@ -35,17 +57,10 @@ function parseTree(tree: unknown): BuilderNode[] {
   return []
 }
 
-function collectTypes(nodes: BuilderNode[], acc: Set<string>) {
-  for (const node of nodes) {
-    if (node && typeof node.type === 'string') acc.add(node.type)
-    if (Array.isArray(node?.children)) collectTypes(node.children, acc)
-  }
-}
-
 function hasAllRequiredBlocks(tree: BuilderNode[], required: string[]): boolean {
   if (required.length === 0) return true
   const present = new Set<string>()
-  collectTypes(tree, present)
+  collectRenderedTypes(tree, present)
   return required.every((type) => present.has(type))
 }
 
@@ -54,18 +69,33 @@ function hasAllRequiredBlocks(tree: BuilderNode[], required: string[]): boolean 
 // and fall back to the default hardcoded page.
 function layoutHasPageContent(tree: BuilderNode[]): boolean {
   const present = new Set<string>()
-  collectTypes(tree, present)
+  collectRenderedTypes(tree, present)
   return present.has('page-content')
 }
 
 interface Props {
   children: ReactNode
   pageType: Schemas.PortalPageType
+  accountChooser?: AccountChooserOptions
+  magicLinkVerify?: MagicLinkVerifyOptions
 }
 
-export function PortalLayoutWrapper({ children, pageType }: Props) {
+export function PortalLayoutWrapper({
+  children,
+  pageType,
+  accountChooser,
+  magicLinkVerify,
+}: Props) {
   const { realm_name } = useParams<RouterParams>()
   const realm = realm_name ?? 'master'
+  const { search } = useLocation()
+  // Passed to every render of the tree: links keep the application's sign-in query, and "Email
+  // verified" offers a sign-in only when that query names the client to sign in to.
+  const flowOptions = {
+    authFlowSearch: search,
+    hideSignInLink: pageType === 'email_verified' && !hasAuthFlowClient(search),
+    pageType,
+  }
 
   const { data: activeData, isLoading: isThemeLoading } = useGetActivePortalTheme({
     realm,
@@ -93,6 +123,10 @@ export function PortalLayoutWrapper({ children, pageType }: Props) {
   // identity providers available to the `identity_providers` block.
   const { data: loginSettings } = useGetLoginSettings({ realm })
   const identityProviders = loginSettings?.identity_providers ?? []
+  usePortalDocumentTitle(
+    pageType,
+    loginSettings ? { displayName: loginSettings.display_name, name: loginSettings.name } : null
+  )
 
   // TOTP setup: when the user is mid-enrolment we need to fetch the QR
   // code + secret from the backend's setup endpoint. Only run the query
@@ -165,7 +199,13 @@ export function PortalLayoutWrapper({ children, pageType }: Props) {
   // applies the vars to `:root` before the browser paints, killing the
   // last ~50ms of flash that survived the React-side fallback alone.
   const cachedVars = useMemo(() => readCachedCssVars(realm), [realm])
-  const tokens = activeData?.design_tokens
+  const isDarkScheme = useMediaQuery('(prefers-color-scheme: dark)')
+  const tokens = useMemo(
+    () =>
+      activeData &&
+      (isDarkScheme ? withDarkPalette(activeData.design_tokens) : activeData.design_tokens),
+    [activeData, isDarkScheme],
+  )
   const cssVars = useMemo(() => {
     if (tokens) {
       return themeToCssVars(mergeWithDefaults(tokens)) as unknown as CSSProperties
@@ -175,6 +215,19 @@ export function PortalLayoutWrapper({ children, pageType }: Props) {
     }
     return themeToCssVars(mergeWithDefaults(undefined)) as CSSProperties
   }, [tokens, cachedVars])
+  const hasDarkPalette = activeData ? Boolean(activeData.design_tokens.darkColors) : false
+  // A dark palette draws outlines in its text colour.
+  // Blocks with their own surface keep the light palette.
+  const darkPalette = useMemo(() => {
+    if (!isDarkScheme || !hasDarkPalette || !activeData) {
+      return { vars: {}, own: { apply: '', release: '' } }
+    }
+    const own = ownSurfaceTheme(mergeWithDefaults(activeData.design_tokens))
+    return {
+      vars: { ...darkPaletteCssVars(mergeWithDefaults(tokens)), ...own.vars },
+      own,
+    }
+  }, [isDarkScheme, hasDarkPalette, activeData, tokens])
   useEffect(() => {
     if (activeData?.design_tokens) {
       writeCachedCssVars(
@@ -204,11 +257,30 @@ export function PortalLayoutWrapper({ children, pageType }: Props) {
   // block reads this through the render options and shows or hides
   // itself accordingly.
   const [formError, setFormError] = useState<string | null>(null)
+  const hasErrorBanner =
+    hasAllRequiredBlocks(pageTree, FORM_ERROR_BANNER) ||
+    hasAllRequiredBlocks(layoutTree, FORM_ERROR_BANNER)
+  const reportFormError = (message: string | null) => {
+    if (hasErrorBanner) {
+      setFormError(message)
+      return
+    }
+    if (message) toast.error(message)
+  }
   const { onSubmit, isSubmitting, onDeviceDeny, deviceResult, onDeviceReset, onConsentDeny } =
     usePortalPageSubmit(pageType, {
-      onFormError: setFormError,
+      onFormError: reportFormError,
       consentOptionalScopes: consent?.optionalScopes,
+      magicLinkVerify,
     })
+
+  // The magic link is verified above this wrapper, so its failure arrives as a prop rather than
+  // through a submit handler: shown in the page's banner, or as a toast when it has none.
+  const magicLinkError = magicLinkVerify?.errorMessage ?? null
+  const shownFormError = formError ?? magicLinkError
+  useEffect(() => {
+    if (pageIsValid && !hasErrorBanner && magicLinkError) toast.error(magicLinkError)
+  }, [magicLinkError, pageIsValid, hasErrorBanner])
 
   // Passkey + magic-link buttons rendered inside the custom portal tree
   // expose themselves via `data-fk-action` (see renderer.tsx). The React
@@ -268,11 +340,16 @@ export function PortalLayoutWrapper({ children, pageType }: Props) {
         const email = String(
           formData?.get('email') ?? formData?.get('username') ?? '',
         ).trim()
-        const query = email ? `?email=${encodeURIComponent(email)}` : ''
-        navigate(`/realms/${realm}/authentication/magic-link-request${query}`)
+        // Keep the application's sign-in query, so "Back to login" there returns to it.
+        const query = new URLSearchParams(authFlowSearch(search))
+        if (email) query.set('email', email)
+        const queryString = query.toString()
+        navigate(
+          `/realms/${realm}/authentication/magic-link-request${queryString ? `?${queryString}` : ''}`,
+        )
       }
     },
-    [navigate, onConsentDeny, onDeviceDeny, onPasskeyLogin, realm],
+    [navigate, onConsentDeny, onDeviceDeny, onPasskeyLogin, realm, search],
   )
 
   if (
@@ -295,7 +372,14 @@ export function PortalLayoutWrapper({ children, pageType }: Props) {
     // but visually hidden: its effects (the redirect) still run, the user just
     // never sees the fallback form flash.
     return (
-      <div style={{ ...cssVars, minHeight: '100vh', background: 'var(--fk-color-page-bg)' }}>
+      <div
+        style={{
+          ...cssVars,
+          ...darkPalette.vars,
+          minHeight: '100vh',
+          background: 'var(--fk-color-page-bg)',
+        }}
+      >
         <div
           aria-hidden
           style={{
@@ -324,10 +408,12 @@ export function PortalLayoutWrapper({ children, pageType }: Props) {
 
   // Collect responsive overrides from both the page tree and the layout tree
   // (each node's id is unique across them) into a single <style> block.
-  const breakpointCss = [
-    generateBreakpointCss(pageTree),
-    generateBreakpointCss(layoutTree),
-  ]
+  // The light palette follows each block's background across widths.
+  const treeCss = (tree: BuilderNode[]): string =>
+    [generateBreakpointCss(tree), ownSurfaceCss(tree, darkPalette.own, BREAKPOINT_WIDTHS)]
+      .filter(Boolean)
+      .join('\n')
+  const breakpointCss = [treeCss(pageTree), treeCss(layoutTree)]
     .filter(Boolean)
     .join('\n')
 
@@ -391,6 +477,7 @@ export function PortalLayoutWrapper({ children, pageType }: Props) {
    */
   const pageSurface: CSSProperties = {
     ...cssVars,
+    ...darkPalette.vars,
     minHeight: '100vh',
     background: 'var(--fk-color-page-bg)',
     display: 'flex',
@@ -412,13 +499,11 @@ export function PortalLayoutWrapper({ children, pageType }: Props) {
     const verifiedTree = parseTree(verifiedData?.page_tree)
     if (deviceResult === 'approved' && verifiedTree.length > 0) {
       const verifiedContent: ReactNode = treeToReactNode(verifiedTree, {
+        ...flowOptions,
         runtime: true,
         identityProviders,
       })
-      const verifiedStyleCss = [
-        generateBreakpointCss(verifiedTree),
-        generateBreakpointCss(layoutTree),
-      ]
+      const verifiedStyleCss = [treeCss(verifiedTree), treeCss(layoutTree)]
         .filter(Boolean)
         .join('\n')
       const verifiedStyle = verifiedStyleCss ? (
@@ -430,6 +515,7 @@ export function PortalLayoutWrapper({ children, pageType }: Props) {
           {buttonInteractionStyle}
           {layoutIsValid
             ? treeToReactNode(layoutTree, {
+                ...flowOptions,
                 runtime: true,
                 pageContent: verifiedContent,
                 identityProviders,
@@ -461,8 +547,8 @@ export function PortalLayoutWrapper({ children, pageType }: Props) {
   }
 
   const pageContent: ReactNode = (
-    <form onSubmit={handleSubmit}>
-      {treeToReactNode(pageTree, { runtime: true, identityProviders, totpSetup, deviceConsent, consent, formError, isSubmitting })}
+    <form method='post' onSubmit={handleSubmit}>
+      {treeToReactNode(pageTree, { ...flowOptions, runtime: true, identityProviders, totpSetup, deviceConsent, consent, accountChooser, formError: shownFormError, isSubmitting })}
     </form>
   )
 
@@ -480,7 +566,7 @@ export function PortalLayoutWrapper({ children, pageType }: Props) {
     <div style={pageSurface} onClick={handlePortalActionClick}>
       {responsiveStyle}
       {buttonInteractionStyle}
-      {treeToReactNode(layoutTree, { runtime: true, pageContent, identityProviders, totpSetup, deviceConsent, consent, formError, isSubmitting })}
+      {treeToReactNode(layoutTree, { ...flowOptions, runtime: true, pageContent, identityProviders, totpSetup, deviceConsent, consent, accountChooser, formError: shownFormError, isSubmitting })}
     </div>
   )
 }

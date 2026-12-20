@@ -87,6 +87,14 @@ impl From<CoreError> for ApiError {
             CoreError::InvalidSamlConfig(detail) => {
                 Self::BadRequest(CoreError::InvalidSamlConfig(detail).to_string().into())
             }
+            CoreError::InvalidClientAuthentication(detail) => Self::BadRequest(
+                CoreError::InvalidClientAuthentication(detail)
+                    .to_string()
+                    .into(),
+            ),
+            CoreError::InvalidCertificate(detail) => {
+                Self::BadRequest(CoreError::InvalidCertificate(detail).to_string().into())
+            }
             CoreError::SamlAttributeMapperNotFound => Self::NotFound(
                 "No SAML attribute mapper is registered under this identifier".into(),
             ),
@@ -176,6 +184,10 @@ impl From<CoreError> for ApiError {
             CoreError::SessionExpired => Self::Unauthorized("Session expired".into()),
             CoreError::ReauthenticationRequired => {
                 Self::Unauthorized("Re-authentication required".into())
+            }
+            CoreError::DeviceSessionNotFound => Self::NotFound("Device session not found".into()),
+            CoreError::AccountSelectionRequired => {
+                Self::Unauthorized("Account selection required".into())
             }
             CoreError::InvalidSession => Self::Unauthorized("Invalid session".into()),
             CoreError::SessionCreateError => {
@@ -319,6 +331,18 @@ impl From<CoreError> for ApiError {
                 error: "invalid_target".into(),
                 error_description: "The requested resource is not allowed for this realm.".into(),
             },
+            CoreError::InvalidRequestUri => Self::OAuthError {
+                error: "invalid_request_uri".into(),
+                error_description: "The request_uri is unknown, expired or already used.".into(),
+            },
+            CoreError::PushedAuthorizationRequired => Self::OAuthError {
+                error: "invalid_request".into(),
+                error_description: "This client must use pushed authorization requests.".into(),
+            },
+            CoreError::UnmetAuthenticationRequirements => Self::OAuthError {
+                error: "unmet_authentication_requirements".into(),
+                error_description: "No requested acr value is known to this realm.".into(),
+            },
             CoreError::UserDisabled => Self::Forbidden("User account is disabled".into()),
             CoreError::AccountLocked => Self::Unauthorized(
                 "Account is temporarily locked due to too many failed login attempts".into(),
@@ -369,7 +393,9 @@ impl From<CoreError> for ApiError {
             CoreError::PortalLayoutInUse => Self::BadRequest(
                 "Portal layout is referenced by one or more themes and cannot be deleted".into(),
             ),
-            CoreError::PortalLayoutInvalidTree(details) => {
+            CoreError::PortalLayoutInvalidTree(details)
+            | CoreError::PortalTreeUnsafeStyle(details)
+            | CoreError::PortalTreeInvalidBlock(details) => {
                 Self::validation_error("tree", reason, details)
             }
             CoreError::PasswordPolicyViolation(details) => {
@@ -418,6 +444,22 @@ impl From<CoreError> for ApiError {
                 "Authorization is not enabled for this realm",
                 reason,
             )),
+            CoreError::InvalidSecretGracePeriod(message) => {
+                Self::BadRequest(ApiErrorBody::new(message, reason))
+            }
+            CoreError::ClientHasNoSecret => Self::BadRequest(ApiErrorBody::new(
+                "This client has no secret to rotate",
+                reason,
+            )),
+            CoreError::InvalidRealmBundle(_)
+            | CoreError::RealmBundleWithoutKeys
+            | CoreError::InvalidBundlePassphrase
+            | CoreError::MasterRealmNotTransferable => {
+                Self::BadRequest(ApiErrorBody::new(error.to_string(), reason))
+            }
+            CoreError::RealmBundleConflict(_) => {
+                Self::Conflict(ApiErrorBody::new(error.to_string(), reason))
+            }
             CoreError::PasswordCredentialAlreadyExists => {
                 Self::Conflict("User already has a password credential".into())
             }
@@ -441,6 +483,10 @@ impl From<CoreError> for ApiError {
             CoreError::CodeVerifierMissing => Self::OAuthError {
                 error: "invalid_grant".into(),
                 error_description: "code_verifier is required when code_challenge was used at authorization".into(),
+            },
+            CoreError::CodeVerifierWithoutChallenge => Self::OAuthError {
+                error: "invalid_grant".into(),
+                error_description: "code_verifier was sent for an authorization code issued without code_challenge".into(),
             },
         };
 
@@ -477,6 +523,10 @@ impl From<DeviceFlowError> for ApiError {
             DeviceFlowError::InvalidClient => {
                 oauth("invalid_client", "Client authentication failed.")
             }
+            DeviceFlowError::CertificateRequired => oauth(
+                "invalid_request",
+                "This client receives certificate-bound tokens and presented no certificate.",
+            ),
             DeviceFlowError::UnauthorizedClient => oauth(
                 "unauthorized_client",
                 "The client is not authorized to use the device authorization grant.",

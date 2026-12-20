@@ -1,5 +1,4 @@
 use std::fmt;
-use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -88,6 +87,8 @@ pub enum DeliveryErrorCode {
     ClientBuildFailed,
     HeaderEncodingFailed,
     Transport,
+    /// The webhook's signing secret could not be opened, so nothing was sent.
+    SecretUnavailable,
     HttpStatus(u16),
 }
 
@@ -103,6 +104,7 @@ impl DeliveryErrorCode {
             Self::ClientBuildFailed => "client_build_failed".to_string(),
             Self::HeaderEncodingFailed => "header_encoding_failed".to_string(),
             Self::Transport => "transport_error".to_string(),
+            Self::SecretUnavailable => "secret_unavailable".to_string(),
             Self::HttpStatus(status) => format!("http_{status}"),
         }
     }
@@ -118,6 +120,7 @@ impl DeliveryErrorCode {
             "client_build_failed" => Some(Self::ClientBuildFailed),
             "header_encoding_failed" => Some(Self::HeaderEncodingFailed),
             "transport_error" => Some(Self::Transport),
+            "secret_unavailable" => Some(Self::SecretUnavailable),
             other => other
                 .strip_prefix("http_")
                 .and_then(|status| status.parse().ok())
@@ -135,7 +138,8 @@ impl DeliveryErrorCode {
             Self::DnsResolutionFailed
             | Self::ClientBuildFailed
             | Self::HeaderEncodingFailed
-            | Self::Transport => true,
+            | Self::Transport
+            | Self::SecretUnavailable => true,
             Self::HttpStatus(status) => {
                 (500..600).contains(&status) || status == 429 || status == 408
             }
@@ -279,10 +283,6 @@ impl WebhookDelivery {
         self.leased_until = None;
         self.updated_at = now;
     }
-
-    pub fn elapsed_since_created(&self, now: DateTime<Utc>) -> Duration {
-        (now - self.created_at).to_std().unwrap_or(Duration::ZERO)
-    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -363,6 +363,10 @@ mod tests {
             "header_encoding_failed"
         );
         assert_eq!(DeliveryErrorCode::Transport.as_code(), "transport_error");
+        assert_eq!(
+            DeliveryErrorCode::SecretUnavailable.as_code(),
+            "secret_unavailable"
+        );
         assert_eq!(DeliveryErrorCode::HttpStatus(503).as_code(), "http_503");
     }
 
@@ -378,6 +382,7 @@ mod tests {
             DeliveryErrorCode::ClientBuildFailed,
             DeliveryErrorCode::HeaderEncodingFailed,
             DeliveryErrorCode::Transport,
+            DeliveryErrorCode::SecretUnavailable,
             DeliveryErrorCode::HttpStatus(500),
             DeliveryErrorCode::HttpStatus(429),
         ];
@@ -402,6 +407,7 @@ mod tests {
             DeliveryErrorCode::DnsResolutionFailed,
             DeliveryErrorCode::ClientBuildFailed,
             DeliveryErrorCode::HeaderEncodingFailed,
+            DeliveryErrorCode::SecretUnavailable,
         ] {
             assert!(code.is_retryable(), "{code:?} should be retryable");
         }
@@ -545,27 +551,6 @@ mod tests {
         assert_eq!(delivery.attempt_count, 0);
         assert_eq!(delivery.next_attempt_at, Some(replay_at));
         assert!(delivery.leased_until.is_none());
-    }
-
-    #[test]
-    fn the_elapsed_budget_is_measured_from_creation() {
-        let delivery = sample();
-
-        assert_eq!(
-            delivery.elapsed_since_created(now() + chrono::Duration::seconds(90)),
-            Duration::from_secs(90)
-        );
-        assert_eq!(delivery.elapsed_since_created(now()), Duration::ZERO);
-    }
-
-    #[test]
-    fn a_clock_running_backwards_yields_no_elapsed_budget_rather_than_panicking() {
-        let delivery = sample();
-
-        assert_eq!(
-            delivery.elapsed_since_created(now() - chrono::Duration::hours(1)),
-            Duration::ZERO
-        );
     }
 
     #[test]

@@ -1,21 +1,26 @@
 #![allow(dead_code)]
 
+pub mod mtls;
+
 use ferriskey_core::domain::common::PasswordHashingCost;
 use std::{
     env,
+    net::SocketAddr,
     sync::{Arc, Mutex, OnceLock},
 };
 
 use axum::Router;
+use axum::extract::ConnectInfo;
 use axum_test::TestServer;
 use ferriskey_api::{
     application::http::server::{app_state::AppState, http_server::router},
-    args::{Args, ServerArgs},
+    args::{Args, ClientCertificateArgs, ServerArgs, TlsClientAuth},
 };
 use ferriskey_core::{
     application::create_service_with_secrets,
     domain::common::{
-        DatabaseConfig, FerriskeyConfig, entities::StartupConfig, ports::CoreService,
+        DatabaseConfig, FerriskeyConfig, RefreshTokenCommit, RefreshTokenFormat,
+        entities::StartupConfig, ports::CoreService,
     },
 };
 use serde_json::{Value, json};
@@ -32,6 +37,8 @@ pub struct TestApp {
     pub realm: String,
     pub realm_id: Uuid,
     pub pool: PgPool,
+    database: DatabaseConfig,
+    config_cache_ttl_seconds: u64,
 }
 
 static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
@@ -39,6 +46,20 @@ static APP: OnceLock<TestApp> = OnceLock::new();
 static CACHED_APP: OnceLock<TestApp> = OnceLock::new();
 static FORWARDED_APP: OnceLock<TestApp> = OnceLock::new();
 static SEALED_APP: OnceLock<TestApp> = OnceLock::new();
+static OPAQUE_APP: OnceLock<TestApp> = OnceLock::new();
+static OPAQUE_APP_JWT_VIEW: OnceLock<TestApp> = OnceLock::new();
+static CACHED_OPAQUE_APP: OnceLock<TestApp> = OnceLock::new();
+static ASYNC_COMMIT_OPAQUE_APP: OnceLock<TestApp> = OnceLock::new();
+
+static MTLS_APP: OnceLock<TestApp> = OnceLock::new();
+static MTLS_OPAQUE_APP: OnceLock<TestApp> = OnceLock::new();
+static DIRECT_TLS_APP: OnceLock<TestApp> = OnceLock::new();
+
+pub const PUBLIC_URL: &str = "https://auth.test";
+pub const MTLS_PUBLIC_URL: &str = "https://mtls.auth.test";
+pub const CLIENT_CERT_HEADER: &str = "client-cert";
+pub const TRUSTED_PROXY: &str = "10.0.0.7:41000";
+pub const UNTRUSTED_PEER: &str = "203.0.113.9:41000";
 
 pub const SEALING_KEYS: &str = "kid-a:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
 
@@ -63,8 +84,74 @@ pub fn forwarded_app() -> &'static TestApp {
     FORWARDED_APP.get_or_init(|| boot_blocking(0, false, true))
 }
 
+pub fn opaque_app() -> &'static TestApp {
+    OPAQUE_APP.get_or_init(|| boot_with(0, false, false, "", RefreshTokenFormat::Opaque))
+}
+
+pub fn jwt_view_of_opaque_app() -> &'static TestApp {
+    let opaque = opaque_app();
+    OPAQUE_APP_JWT_VIEW.get_or_init(|| {
+        let sibling = opaque.sibling(RefreshTokenFormat::Jwt);
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => tokio::task::block_in_place(|| handle.block_on(sibling)),
+            Err(_) => rt().block_on(sibling),
+        }
+    })
+}
+
+/// The realm of [`opaque_app`], served by an instance whose refresh tokens skip waiting for the
+/// disk.
+pub fn async_commit_opaque_app() -> &'static TestApp {
+    let opaque = opaque_app();
+    ASYNC_COMMIT_OPAQUE_APP.get_or_init(|| {
+        let sibling = opaque.sibling_with(RefreshTokenFormat::Opaque, RefreshTokenCommit::Async);
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => tokio::task::block_in_place(|| handle.block_on(sibling)),
+            Err(_) => rt().block_on(sibling),
+        }
+    })
+}
+
+pub fn cached_opaque_app() -> &'static TestApp {
+    CACHED_OPAQUE_APP.get_or_init(|| boot_with(60, true, false, "", RefreshTokenFormat::Opaque))
+}
+
 pub fn sealed_app() -> &'static TestApp {
     SEALED_APP.get_or_init(|| boot_sealed_blocking(SEALING_KEYS))
+}
+
+fn reading_client_certificates() -> ServerArgs {
+    ServerArgs {
+        public_url: Some(PUBLIC_URL.to_string()),
+        mtls_public_url: Some(MTLS_PUBLIC_URL.to_string()),
+        client_certificate: Some(ClientCertificateArgs {
+            header: CLIENT_CERT_HEADER.parse().expect("header name"),
+            trusted_proxies: vec!["10.0.0.0/8".parse().expect("trusted network")],
+        }),
+        ..ServerArgs::default()
+    }
+}
+
+pub fn mtls_app() -> &'static TestApp {
+    MTLS_APP
+        .get_or_init(|| boot_server(reading_client_certificates(), RefreshTokenFormat::default()))
+}
+
+pub fn mtls_opaque_app() -> &'static TestApp {
+    MTLS_OPAQUE_APP
+        .get_or_init(|| boot_server(reading_client_certificates(), RefreshTokenFormat::Opaque))
+}
+
+pub fn direct_tls_app() -> &'static TestApp {
+    DIRECT_TLS_APP.get_or_init(|| {
+        boot_server(
+            ServerArgs {
+                tls_client_auth: TlsClientAuth::Request,
+                ..ServerArgs::default()
+            },
+            RefreshTokenFormat::default(),
+        )
+    })
 }
 
 fn boot_blocking(
@@ -77,11 +164,50 @@ fn boot_blocking(
         seed_default_scopes,
         trust_forwarded_for,
         "",
+        RefreshTokenFormat::default(),
     )
 }
 
 fn boot_sealed_blocking(secrets_encryption_keys: &str) -> TestApp {
-    boot_with(0, false, false, secrets_encryption_keys)
+    boot_with(
+        0,
+        false,
+        false,
+        secrets_encryption_keys,
+        RefreshTokenFormat::default(),
+    )
+}
+
+/// A fresh instance whose master realm is named `master`, as in production:
+/// realm creation and realm import look the master realm up by that name.
+pub async fn master_instance(secrets_encryption_keys: &str) -> TestApp {
+    TestApp::boot(
+        0,
+        false,
+        ServerArgs::default(),
+        secrets_encryption_keys,
+        RefreshTokenFormat::default(),
+        Some("master"),
+    )
+    .await
+}
+
+fn boot_server(server: ServerArgs, refresh_token_format: RefreshTokenFormat) -> TestApp {
+    block_on_boot(TestApp::boot(
+        0,
+        false,
+        server,
+        "",
+        refresh_token_format,
+        None,
+    ))
+}
+
+fn block_on_boot(boot: impl Future<Output = TestApp>) -> TestApp {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => tokio::task::block_in_place(|| handle.block_on(boot)),
+        Err(_) => rt().block_on(boot),
+    }
 }
 
 fn boot_with(
@@ -89,17 +215,19 @@ fn boot_with(
     seed_default_scopes: bool,
     trust_forwarded_for: bool,
     secrets_encryption_keys: &str,
+    refresh_token_format: RefreshTokenFormat,
 ) -> TestApp {
-    let boot = TestApp::boot(
+    block_on_boot(TestApp::boot(
         config_cache_ttl_seconds,
         seed_default_scopes,
-        trust_forwarded_for,
+        ServerArgs {
+            trust_forwarded_for,
+            ..ServerArgs::default()
+        },
         secrets_encryption_keys,
-    );
-    match tokio::runtime::Handle::try_current() {
-        Ok(handle) => tokio::task::block_in_place(|| handle.block_on(boot)),
-        Err(_) => rt().block_on(boot),
-    }
+        refresh_token_format,
+        None,
+    ))
 }
 
 fn env_or(key: &str, default: &str) -> String {
@@ -117,8 +245,10 @@ impl TestApp {
     async fn boot(
         config_cache_ttl_seconds: u64,
         seed_default_scopes: bool,
-        trust_forwarded_for: bool,
+        server: ServerArgs,
         secrets_encryption_keys: &str,
+        refresh_token_format: RefreshTokenFormat,
+        master_realm: Option<&str>,
     ) -> TestApp {
         let host = env_or("DATABASE_HOST", "localhost");
         let port = env_u16_or("DATABASE_PORT", 5432);
@@ -149,30 +279,38 @@ impl TestApp {
             .await
             .expect("run migrations");
 
+        let database = DatabaseConfig {
+            host,
+            port,
+            username: user,
+            password,
+            name,
+            schema,
+            max_connections: 100,
+            min_connections: 5,
+            statement_timeout: None,
+        };
+
         let service = create_service_with_secrets(
             FerriskeyConfig {
                 webhook_allow_private_endpoints: false,
                 client_metadata_allow_private_endpoints: false,
+                revocation_allow_private_endpoints: server.client_certificate.is_some(),
                 config_cache_ttl_seconds,
                 password_hashing: PasswordHashingCost::default(),
+                refresh_token_format,
+                refresh_token_commit: Default::default(),
                 webapp_url: "http://localhost:5555".to_string(),
-                database: DatabaseConfig {
-                    host,
-                    port,
-                    username: user,
-                    password,
-                    name,
-                    schema,
-                    max_connections: 100,
-                    min_connections: 5,
-                },
+                database: database.clone(),
             },
             secrets_encryption_keys,
         )
         .await
         .expect("create service");
 
-        let realm = format!("oidc-{}", Uuid::new_v4().simple());
+        let realm = master_realm
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("oidc-{}", Uuid::new_v4().simple()));
         service
             .initialize_application(StartupConfig {
                 webapp_url: "http://localhost:5555".to_string(),
@@ -199,10 +337,7 @@ impl TestApp {
             .expect("fetch realm id");
 
         let args = Args {
-            server: ServerArgs {
-                trust_forwarded_for,
-                ..ServerArgs::default()
-            },
+            server,
             ..Args::default()
         };
         let state = AppState::new(Arc::new(args), service);
@@ -213,12 +348,99 @@ impl TestApp {
             realm,
             realm_id,
             pool,
+            database,
+            config_cache_ttl_seconds,
+        }
+    }
+
+    pub async fn sibling(&self, refresh_token_format: RefreshTokenFormat) -> TestApp {
+        self.sibling_with(refresh_token_format, RefreshTokenCommit::default())
+            .await
+    }
+
+    pub async fn sibling_with(
+        &self,
+        refresh_token_format: RefreshTokenFormat,
+        refresh_token_commit: RefreshTokenCommit,
+    ) -> TestApp {
+        self.sibling_configured(refresh_token_format, refresh_token_commit, false)
+            .await
+    }
+
+    pub async fn sibling_reaching_private_endpoints(&self) -> TestApp {
+        self.sibling_configured(
+            RefreshTokenFormat::default(),
+            RefreshTokenCommit::default(),
+            true,
+        )
+        .await
+    }
+
+    async fn sibling_configured(
+        &self,
+        refresh_token_format: RefreshTokenFormat,
+        refresh_token_commit: RefreshTokenCommit,
+        allow_private_endpoints: bool,
+    ) -> TestApp {
+        let service = create_service_with_secrets(
+            FerriskeyConfig {
+                webhook_allow_private_endpoints: allow_private_endpoints,
+                client_metadata_allow_private_endpoints: false,
+                revocation_allow_private_endpoints: false,
+                config_cache_ttl_seconds: self.config_cache_ttl_seconds,
+                password_hashing: PasswordHashingCost::default(),
+                refresh_token_format,
+                refresh_token_commit,
+                webapp_url: "http://localhost:5555".to_string(),
+                database: DatabaseConfig {
+                    max_connections: 10,
+                    min_connections: 1,
+                    statement_timeout: None,
+                    ..self.database.clone()
+                },
+            },
+            "",
+        )
+        .await
+        .expect("create sibling service");
+
+        let state = AppState::new(Arc::new(Args::default()), service);
+        TestApp {
+            router: Mutex::new(router(state).expect("build router")),
+            realm: self.realm.clone(),
+            realm_id: self.realm_id,
+            pool: self.pool.clone(),
+            database: self.database.clone(),
+            config_cache_ttl_seconds: self.config_cache_ttl_seconds,
+        }
+    }
+
+    /// The same instance, with the realm helpers pointed at another realm.
+    pub fn realm_view(&self, realm: &str, realm_id: Uuid) -> TestApp {
+        TestApp {
+            router: Mutex::new(self.router.lock().expect("router mutex poisoned").clone()),
+            realm: realm.to_string(),
+            realm_id,
+            pool: self.pool.clone(),
+            database: self.database.clone(),
+            config_cache_ttl_seconds: self.config_cache_ttl_seconds,
         }
     }
 
     pub fn server(&self) -> TestServer {
         let router = self.router.lock().expect("router mutex poisoned").clone();
         TestServer::new(router).expect("create test server")
+    }
+
+    pub fn router(&self) -> Router {
+        self.router.lock().expect("router mutex poisoned").clone()
+    }
+
+    pub fn server_reached_from(&self, peer: &str) -> TestServer {
+        let peer: SocketAddr = peer.parse().expect("peer address");
+        let router = self.router.lock().expect("router mutex poisoned").clone();
+        TestServer::new(router.layer(axum::Extension(ConnectInfo(peer))))
+            .expect("create test server")
     }
 
     pub fn path(&self, suffix: &str) -> String {
@@ -230,6 +452,24 @@ impl TestApp {
     }
 
     pub async fn client(&self, spec: ClientSpec) -> SeededClient {
+        self.client_in(self.realm_id, spec).await
+    }
+
+    pub async fn create_realm(&self) -> (String, Uuid) {
+        let id = Uuid::new_v4();
+        let name = format!("other-{}", Uuid::new_v4().simple());
+        sqlx::query(
+            "INSERT INTO realms (id, name, created_at, updated_at) VALUES ($1, $2, NOW(), NOW())",
+        )
+        .bind(id)
+        .bind(&name)
+        .execute(&self.pool)
+        .await
+        .expect("insert realm");
+        (name, id)
+    }
+
+    pub async fn client_in(&self, realm_id: Uuid, spec: ClientSpec) -> SeededClient {
         let id = Uuid::new_v4();
         let client_id = format!("{}-{}", spec.prefix, Uuid::new_v4().simple());
         let now = chrono::Utc::now().naive_utc();
@@ -247,7 +487,7 @@ impl TestApp {
                VALUES ($1,$2,$3,$3,$4,$5,'openid-connect',$6,$7,$8,$9,$10,$11,$11)"#,
         )
         .bind(id)
-        .bind(self.realm_id)
+        .bind(realm_id)
         .bind(&client_id)
         .bind(spec.secret.as_deref())
         .bind(spec.enabled)
@@ -316,6 +556,15 @@ impl TestApp {
         .execute(&self.pool)
         .await
         .expect("set registration toggles");
+    }
+
+    pub async fn set_user_registration(&self, enabled: bool) {
+        sqlx::query("UPDATE realm_settings SET user_registration_enabled = $1 WHERE realm_id = $2")
+            .bind(enabled)
+            .bind(self.realm_id)
+            .execute(&self.pool)
+            .await
+            .expect("set user registration");
     }
 
     pub async fn set_client_enabled(&self, client: &SeededClient, enabled: bool) {

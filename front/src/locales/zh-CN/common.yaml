@@ -19,6 +19,7 @@ language:
   names:
     en: English
     zh-CN: 简体中文
+    fr: Français
 relative_time:
   just_now: 刚刚
   minutes_other: '{{count}} 分钟前'
@@ -46,6 +47,9 @@ shell:
   navigation: 导航
   open_navigation: 打开导航
   close_navigation: 关闭导航
+  page_load_failed:
+    title: 无法加载此页面
+    hint: 可能已部署新版本。请重新加载后重试。
   sidebar:
     version: v{{version}}
     expand_hint: 展开导航
@@ -456,3 +460,9 @@ toast:
     attribute_map_failed: 无法映射该属性
     attribute_removed: 属性映射已移除
     attribute_remove_failed: 无法移除该属性映射
+
+portal_input:
+  show_password: 显示密码
+
+toaster:
+  label: 通知

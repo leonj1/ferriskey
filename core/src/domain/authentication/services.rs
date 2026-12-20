@@ -1,16 +1,20 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
+use std::thread;
 
 use base64::prelude::{BASE64_URL_SAFE_NO_PAD, Engine as _};
 use chrono::{DateTime, Duration, TimeZone, Utc};
+use ferriskey_domain::client::certificate_rules::{CertificateRules, CertificateUse};
+use ferriskey_domain::device_session::entities::SelectedAccount;
 use ferriskey_security::crypto::password_check::verify_password_credential;
 use ferriskey_security::jwt::ports::KeyStoreRepository;
 use jsonwebtoken::{Header, Validation};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
+use tokio::sync::Semaphore;
 use tracing::{Instrument, error, info, info_span, instrument, warn};
 use uuid::Uuid;
 
@@ -30,13 +34,24 @@ use ferriskey_organization::{
     OrganizationMemberRepository, OrganizationRepository,
 };
 
-use crate::domain::authentication::client_authentication::{ClientGrant, authenticate_client};
+use crate::domain::authentication::assurance::{
+    AcrLoaMap, AcrRequest, AuthenticationContext, AuthenticationFactor, FactorUse,
+    LevelOfAssurance, VerifiedFactor,
+};
+use crate::domain::authentication::client_assertion::ports::{
+    ClientAssertionVerifier, ClientCertificateVerifier,
+};
+use crate::domain::authentication::client_authentication::{
+    ClientGrant, ClientPresentation, ClientProof, authenticate_client, authorize_client,
+    bound_thumbprint, ensure_refresh_binding, refresh_binding, token_binding,
+};
 use crate::domain::authentication::login_context::{LoginContext, VerifiedLogin};
 use crate::domain::authentication::mapper_engine::{
     ClaimSources, ContextGroup, ContextOrganization,
 };
 use crate::domain::authentication::scope::resolve_requested_scope;
 use crate::domain::authentication::service_account_cache::{ServiceAccount, ServiceAccountCache};
+use crate::domain::certificate::Confirmation;
 use crate::domain::maintenance::ports::{
     MaintenanceWhitelistRepository, RealmMaintenanceWhitelistRepository,
 };
@@ -56,13 +71,14 @@ use crate::domain::{
         ports::{
             AdmitLoginInput, AuthService, AuthSessionRepository, ConsentRedirect, LoginActionGrant,
             LoginActionToken, LoginActionTokenRepository, LoginAdmission, LoginAdmissionPort,
+            SessionOrigin,
         },
         value_objects::{
             AuthenticationResult, CodeChallengeMethod, EndSessionInput, EndSessionOutput,
             EvaluateClientScopesInput, EvaluateClientScopesResult, EvaluatedMapper, EvaluatedRoles,
             EvaluatedScope, GenerateTokenInput, GenerateTokensForUserInput, GetUserInfoInput,
             GrantTypeParams, Identity, IntrospectTokenInput, RegisterUserInput, RegisterUserOutput,
-            RegisterUserUrlContext, RevokeTokenInput, UserInfoResponse,
+            RegisterUserUrlContext, RegistrationSsoCookie, RevokeTokenInput, UserInfoResponse,
         },
     },
     client::{
@@ -71,14 +87,20 @@ use crate::domain::{
         redirect_uri_matching::redirect_uri_matches_any,
     },
     client_metadata::{ports::ClientMetadataResolver, validation::client_uri_host},
-    common::{entities::app_errors::CoreError, generate_random_string, generate_random_token},
+    common::{
+        RefreshTokenFormat, entities::app_errors::CoreError, generate_random_string,
+        generate_random_token,
+    },
     credential::{entities::CredentialType, ports::CredentialRepository},
     crypto::HasherRepository,
     email_verification::ports::EmailVerificationService,
     jwt::{
-        JwtError,
+        JwtError, OpaqueRefreshToken, PresentedRefreshToken, RefreshTokenHash,
         entities::{ClaimsTyp, IdTokenClaims, JwkKey, Jwt, JwtClaim, JwtKeyPair},
-        ports::{AccessTokenRepository, RefreshTokenRepository, RotateOutcome},
+        ports::{
+            AccessTokenRepository, ConsumeOutcome, RefreshBinding, RefreshTokenRepository,
+            RefreshTokenSuccessor, RotateOutcome,
+        },
     },
     realm::{
         entities::{RealmId, RealmScope, RealmSetting, Scoped, Unscoped, UnscopedOption},
@@ -103,6 +125,7 @@ use crate::domain::{
         ports::WebhookRepository,
     },
 };
+use crate::infrastructure::common::Retention;
 use ferriskey_domain::token_lifetime::TokenLifetimes;
 use ferriskey_security::jwt::entities::DEFAULT_TEMPORARY_TOKEN_LIFETIME;
 
@@ -113,7 +136,7 @@ use crate::infrastructure::abyss::federation::ldap::LdapClientImpl;
 type OrgScopedRoles = HashMap<Uuid, (Vec<String>, HashMap<String, Vec<String>>)>;
 
 pub(crate) fn sso_token_hash(token: &str) -> String {
-    format!("{:x}", Sha256::digest(token.as_bytes()))
+    hex::encode(Sha256::digest(token.as_bytes()))
 }
 
 fn with_issuer(mut url: String, issuer: Option<&str>) -> String {
@@ -138,6 +161,18 @@ fn consent_error_redirect(
     }
 
     with_issuer(location, issuer)
+}
+
+fn max_age_exceeded(
+    authenticated_at: DateTime<Utc>,
+    now: DateTime<Utc>,
+    max_age: Option<i64>,
+) -> bool {
+    match max_age {
+        None => false,
+        Some(0) => true,
+        Some(max_age) => (now - authenticated_at).num_seconds() > max_age,
+    }
 }
 
 fn resource_is_allowed(allowed_resources: &[String], resource: &str) -> bool {
@@ -330,19 +365,52 @@ fn validate_session_binding(
 /// Open the SSO session a login completes into, or re-authenticate into the
 /// live session the browser still held when it was sent to the login page, so
 /// signing in again does not leave a second session behind.
+struct Finalization {
+    binding: SsoSessionBinding,
+    origin: SessionOrigin,
+}
+
+impl From<SsoSessionBinding> for Finalization {
+    fn from(binding: SsoSessionBinding) -> Self {
+        Self {
+            binding,
+            origin: SessionOrigin::default(),
+        }
+    }
+}
+
+struct ResumedSession {
+    user_id: Uuid,
+    session: Scoped<UserSession>,
+    cookie: String,
+}
+
+pub(crate) struct NewSession<'a> {
+    pub(crate) lifetime_seconds: i64,
+    pub(crate) persistent: bool,
+    pub(crate) origin: &'a SessionOrigin,
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn open_or_reauthenticate_session<S, E>(
     sessions: &S,
     events: &E,
     reauth_session_id: Option<Uuid>,
     user_id: Uuid,
     scope: &RealmScope,
-    session_lifetime_seconds: i64,
-    persistent: bool,
+    new_session: NewSession<'_>,
+    factors: &[FactorUse],
 ) -> Result<(UserSession, String), CoreError>
 where
     S: UserSessionRepository,
     E: SecurityEventRepository,
 {
+    let NewSession {
+        lifetime_seconds: session_lifetime_seconds,
+        persistent,
+        origin,
+    } = new_session;
+
     if let Some(candidate) = reauth_session_id
         && let Some(reauthenticated) = reauthenticate_session(
             sessions,
@@ -352,6 +420,7 @@ where
             scope,
             session_lifetime_seconds,
             persistent,
+            factors,
         )
         .await?
     {
@@ -365,13 +434,17 @@ where
         scope.id(),
         session_lifetime_seconds,
         persistent,
+        origin,
+        factors,
     )
     .await
 }
 
 /// Record a fresh authentication in `candidate`: new secret, new
-/// `authenticated_at`, a lifetime restarted from now. `None` when the session
-/// is gone, revoked meanwhile, or belongs to another account.
+/// `authenticated_at`, the factors of this login, a lifetime restarted from
+/// now. `None` when the session is gone, revoked meanwhile, or belongs to
+/// another account.
+#[allow(clippy::too_many_arguments)]
 async fn reauthenticate_session<S, E>(
     sessions: &S,
     events: &E,
@@ -380,6 +453,7 @@ async fn reauthenticate_session<S, E>(
     scope: &RealmScope,
     session_lifetime_seconds: i64,
     persistent: bool,
+    factors: &[FactorUse],
 ) -> Result<Option<(UserSession, String)>, CoreError>
 where
     S: UserSessionRepository,
@@ -407,6 +481,7 @@ where
     session.authenticated_at = now;
     session.expires_at = now + session_duration;
     session.persistent = persistent;
+    session.authentication_factors = factors.to_vec();
 
     let scoped = Unscoped::new(session.clone()).in_realm(scope)?;
     match sessions.reauthenticate(&scoped).await {
@@ -567,8 +642,10 @@ where
 /// which their session is alive. A dedicated realm-level SSO session lifetime
 /// would be a better fit and is left for follow-up.
 ///
-/// `user_agent` and `ip_address` are left unset: recording the browser's values
-/// means carrying them from the `/auth` request through `auth_sessions`.
+/// `origin` carries the browser's `user_agent` and `ip_address` when the caller
+/// has them; the logins that complete outside the credential request leave
+/// them unset.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn open_user_session<S, E>(
     sessions: &S,
     events: &E,
@@ -576,6 +653,8 @@ pub(crate) async fn open_user_session<S, E>(
     realm_id: RealmId,
     session_lifetime_seconds: i64,
     persistent: bool,
+    origin: &SessionOrigin,
+    factors: &[FactorUse],
 ) -> Result<(UserSession, String), CoreError>
 where
     S: UserSessionRepository,
@@ -592,12 +671,19 @@ where
         CoreError::SessionCreateError
     })?;
 
-    let mut session =
-        UserSession::new(user_id, realm_id.into(), None, None, session_duration, None);
+    let mut session = UserSession::new(
+        user_id,
+        realm_id.into(),
+        origin.user_agent.clone(),
+        origin.ip_address.clone(),
+        session_duration,
+        None,
+    );
 
     let sso_token = generate_random_token();
     session.sso_token_hash = Some(sso_token_hash(&sso_token));
     session.persistent = persistent;
+    session.authentication_factors = factors.to_vec();
 
     sessions.create(&session).await.map_err(|e| {
         warn!(
@@ -748,6 +834,19 @@ fn temporary_token_lifetime(realm_settings: Option<&RealmSetting>) -> i64 {
         .unwrap_or(DEFAULT_TEMPORARY_TOKEN_LIFETIME)
 }
 
+/// The `acr` and `amr` a refresh asserts: the level the session reached under
+/// its built-in name, since the original request is gone.
+fn session_authentication(
+    session: Option<&UserSession>,
+    acr_loa_map: &AcrLoaMap,
+) -> Option<AuthenticationContext> {
+    AuthenticationContext::resolve(
+        &session?.authentication_factors,
+        acr_loa_map,
+        &AcrRequest::default(),
+    )
+}
+
 pub fn second_factor_verified(claims: &JwtClaim) -> bool {
     claims
         .additional_claims
@@ -759,8 +858,16 @@ pub fn second_factor_verified(claims: &JwtClaim) -> bool {
 /// Constant-time comparison of a configured client secret against the one
 /// presented on the token endpoint. `(None, None)` means "no secret configured
 /// and none presented", which is only ever reached for public clients.
-pub(crate) fn normalize_login_email(email: &str) -> String {
+pub fn normalize_login_email(email: &str) -> String {
     email.trim().to_lowercase()
+}
+
+pub fn resolve_registration_username(username: Option<&str>, normalized_email: &str) -> String {
+    username
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or(normalized_email)
+        .to_string()
 }
 
 pub(crate) fn client_secret_matches(stored: Option<&str>, provided: Option<&str>) -> bool {
@@ -791,7 +898,7 @@ fn validate_authorization_code_request(
     client: &Client,
     request_realm_id: RealmId,
     request_redirect_uri: Option<&str>,
-    request_client_secret: Option<&str>,
+    client_proof: ClientProof,
     now: DateTime<Utc>,
 ) -> Result<(), CoreError> {
     if auth_session.protocol != AuthProtocol::OpenIdConnect {
@@ -803,11 +910,7 @@ fn validate_authorization_code_request(
         return Err(CoreError::InvalidAuthorizationCode);
     }
 
-    authenticate_client(
-        client,
-        request_client_secret,
-        ClientGrant::AuthorizationCode,
-    )?;
+    authorize_client(client, client_proof, ClientGrant::AuthorizationCode)?;
 
     // The code belongs to one client. Without this, any client_id in the realm
     // could redeem another client's code and receive tokens minted under its own
@@ -872,6 +975,15 @@ fn pkce_verify(code_verifier: &str, code_challenge: &str, method: &CodeChallenge
             .ct_eq(code_challenge.as_bytes())
             .into(),
     }
+}
+
+/// A request sent straight to `/auth` is refused when the client or its
+/// realm requires pushed authorization requests (RFC 9126 §5, §6).
+fn unpushed_request_allowed(client: &Client, realm: &RealmSetting) -> Result<(), CoreError> {
+    if client.require_pushed_authorization_requests || realm.require_pushed_authorization_requests {
+        return Err(CoreError::PushedAuthorizationRequired);
+    }
+    Ok(())
 }
 
 /// Enforce the PKCE policy of an authorization request (RFC 7636 §4.3).
@@ -951,6 +1063,62 @@ enum IdTokenIssuance {
     Withheld,
 }
 
+struct RefreshPlan {
+    jti: Uuid,
+    expires_at: DateTime<Utc>,
+    lifetime: i64,
+    opaque: Option<OpaqueRefreshToken>,
+}
+
+impl RefreshPlan {
+    fn new(format: RefreshTokenFormat, lifetime: i64) -> Result<Self, CoreError> {
+        let expires_at = Utc
+            .timestamp_opt(Utc::now().timestamp() + lifetime, 0)
+            .single()
+            .ok_or(CoreError::InternalServerError)?;
+
+        Ok(Self {
+            jti: Uuid::new_v4(),
+            expires_at,
+            lifetime,
+            opaque: match format {
+                RefreshTokenFormat::Jwt => None,
+                RefreshTokenFormat::Opaque => Some(OpaqueRefreshToken::generate()),
+            },
+        })
+    }
+
+    fn hash(&self) -> Option<RefreshTokenHash> {
+        self.opaque.as_ref().map(OpaqueRefreshToken::hash)
+    }
+
+    fn opaque_token(&self) -> Option<Jwt> {
+        self.opaque.as_ref().map(|token| Jwt {
+            token: token.as_str().to_owned(),
+            expires_at: self.expires_at.timestamp(),
+        })
+    }
+
+    fn claims(&self, access: &JwtClaim, session_id: Option<Uuid>) -> JwtClaim {
+        let mut claims = JwtClaim::new_refresh_token(
+            access.sub,
+            access.iss.clone(),
+            access.aud.clone(),
+            access.azp.clone(),
+            access.scope.clone(),
+            self.lifetime,
+        );
+        claims.sid = session_id;
+        claims.jti = self.jti;
+        claims
+    }
+}
+
+enum RefreshRow {
+    Insert,
+    AlreadyStored,
+}
+
 struct SignedAccessToken {
     key: JwtKeyPair,
     claims: JwtClaim,
@@ -1001,6 +1169,7 @@ pub struct AuthServiceImpl<
     LAT,
     CO,
     CM,
+    CAV,
 > where
     R: RealmRepository,
     C: ClientRepository,
@@ -1032,6 +1201,7 @@ pub struct AuthServiceImpl<
     LAT: LoginActionTokenRepository,
     CO: ConsentDecisionRepository,
     CM: ClientMetadataResolver,
+    CAV: ClientAssertionVerifier + ClientCertificateVerifier,
 {
     pub(crate) realm_repository: Arc<R>,
     pub(crate) client_repository: Arc<C>,
@@ -1067,6 +1237,8 @@ pub struct AuthServiceImpl<
     pub(crate) consent_service: Arc<ConsentServiceImpl<CO>>,
     pub(crate) client_metadata_resolver: Arc<CM>,
     pub(crate) service_account_cache: Arc<ServiceAccountCache>,
+    pub(crate) client_assertion_verifier: Arc<CAV>,
+    pub(crate) refresh_token_format: RefreshTokenFormat,
 }
 
 impl<
@@ -1100,6 +1272,7 @@ impl<
     LAT,
     CO,
     CM,
+    CAV,
 >
     AuthServiceImpl<
         R,
@@ -1132,6 +1305,7 @@ impl<
         LAT,
         CO,
         CM,
+        CAV,
     >
 where
     R: RealmRepository,
@@ -1164,6 +1338,7 @@ where
     LAT: LoginActionTokenRepository,
     CO: ConsentDecisionRepository,
     CM: ClientMetadataResolver,
+    CAV: ClientAssertionVerifier + ClientCertificateVerifier,
 {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -1200,6 +1375,7 @@ where
         consent_service: Arc<ConsentServiceImpl<CO>>,
         client_metadata_resolver: Arc<CM>,
         service_account_cache: Arc<ServiceAccountCache>,
+        client_assertion_verifier: Arc<CAV>,
     ) -> Self {
         Self {
             realm_repository,
@@ -1236,7 +1412,15 @@ where
             consent_service,
             client_metadata_resolver,
             service_account_cache,
+            client_assertion_verifier,
+            refresh_token_format: RefreshTokenFormat::default(),
         }
+    }
+
+    #[must_use]
+    pub fn with_refresh_token_format(mut self, refresh_token_format: RefreshTokenFormat) -> Self {
+        self.refresh_token_format = refresh_token_format;
+        self
     }
 }
 
@@ -1271,6 +1455,7 @@ impl<
     LAT,
     CO,
     CM,
+    CAV,
 >
     AuthServiceImpl<
         R,
@@ -1303,6 +1488,7 @@ impl<
         LAT,
         CO,
         CM,
+        CAV,
     >
 where
     R: RealmRepository,
@@ -1335,7 +1521,130 @@ where
     LAT: LoginActionTokenRepository,
     CO: ConsentDecisionRepository,
     CM: ClientMetadataResolver,
+    CAV: ClientAssertionVerifier + ClientCertificateVerifier,
 {
+    /// Everything `/auth` checks before it opens a login session. The PAR
+    /// endpoint runs the same checks before it stores a request.
+    pub(crate) async fn resolve_metadata_client(
+        &self,
+        scope: &RealmScope,
+        client_id: &str,
+        redirect_uri: &str,
+        ip_address: Option<&str>,
+    ) -> Result<(), CoreError> {
+        let source_ip = ip_address.and_then(|raw| raw.parse::<IpAddr>().ok());
+
+        self.client_metadata_resolver
+            .resolve(scope, client_id, redirect_uri, source_ip)
+            .await?;
+
+        Ok(())
+    }
+
+    pub(crate) async fn validate_authorization_request(
+        &self,
+        scope: &RealmScope,
+        input: &AuthInput,
+    ) -> Result<Client, CoreError> {
+        self.resolve_metadata_client(
+            scope,
+            &input.client_id,
+            &input.redirect_uri,
+            input.ip_address.as_deref(),
+        )
+        .await?;
+
+        let client = self
+            .client_repository
+            .get_by_client_id(input.client_id.clone(), scope.id())
+            .await?
+            .in_realm(scope)?
+            .into_inner();
+
+        let cimd_enabled = scope
+            .realm()
+            .settings
+            .as_ref()
+            .is_some_and(|settings| settings.cimd_enabled);
+        if client.registration_source == ClientRegistrationSource::MetadataDocument && !cimd_enabled
+        {
+            warn!(
+                client_id = %input.client_id,
+                "rejecting a metadata document client: the realm has turned the feature off"
+            );
+
+            return Err(CoreError::InvalidClient);
+        }
+
+        let protocol = client.protocol;
+
+        if protocol != AuthProtocol::OpenIdConnect {
+            warn!(
+                client_id = %input.client_id,
+                %protocol,
+                "rejecting an authorization request: this endpoint only serves openid-connect clients"
+            );
+
+            return Err(CoreError::InvalidClient);
+        }
+
+        let client_redirect_uris = self
+            .redirect_uri_repository
+            .get_enabled_by_client_id(client.id)
+            .await?;
+
+        if !redirect_uri_matches_any(
+            client_redirect_uris.iter().map(|uri| uri.value.as_str()),
+            &input.redirect_uri,
+        ) {
+            return Err(CoreError::InvalidRedirectUri);
+        }
+
+        if !client.enabled {
+            return Err(CoreError::InvalidClient);
+        }
+
+        if !input.pushed {
+            let realm_settings = self.realm_settings_of(scope).await?;
+            unpushed_request_allowed(&client, &realm_settings)?;
+        }
+
+        pkce_request_allowed(
+            &client,
+            input.code_challenge.as_deref(),
+            input.code_challenge_method.as_ref(),
+        )?;
+
+        if input.acr_essential {
+            let acr_request = AcrRequest::parse(input.acr_values.as_deref());
+            let default_acr_loa_map = AcrLoaMap::default();
+            let acr_loa_map = scope
+                .realm()
+                .settings
+                .as_ref()
+                .map_or(&default_acr_loa_map, |settings| &settings.acr_loa_map);
+
+            if !acr_request.names_a_known_level(acr_loa_map) {
+                return Err(CoreError::UnmetAuthenticationRequirements);
+            }
+        }
+
+        if let Some(resource) = input.resource.as_deref() {
+            let allowed_resources = self
+                .realm_repository
+                .get_realm_settings(scope.id())
+                .await?
+                .map(|settings| settings.allowed_resources)
+                .unwrap_or_default();
+
+            if !resource_is_allowed(&allowed_resources, resource) {
+                return Err(CoreError::InvalidTarget);
+            }
+        }
+
+        Ok(client)
+    }
+
     fn expires_in_from(exp: i64) -> u32 {
         let now = Utc::now().timestamp();
         if exp <= now { 0 } else { (exp - now) as u32 }
@@ -1650,6 +1959,7 @@ where
             access_claims.aud = vec![resource.clone()];
         }
         access_claims.additional_claims = access_mapper_output.claims;
+        access_claims.cnf = input.confirmation.clone();
 
         // `preferred_username` and `email` are now injected exclusively via protocol
         // mappers bound to the `profile` / `email` scopes.  Clearing the hard-coded
@@ -1696,6 +2006,8 @@ where
             aud: access_claims.azp.clone(),
             azp: Some(access_claims.azp.clone()),
             auth_time: None,
+            acr: None,
+            amr: None,
             email: None,
             email_verified: None,
             exp: iat + id_token_lifetime,
@@ -1750,11 +2062,12 @@ where
             refresh_token_lifetime: lifetimes.refresh_token,
             id_token_lifetime: lifetimes.id_token,
             nonce: None,
-            refresh_jti_override: None,
             // Preview only — nothing is signed or persisted, so there is no session.
             session_id: None,
             auth_time: None,
+            authentication: None,
             resource: None,
+            confirmation: None,
         };
 
         // Effective role scope mappings: the user's directly-assigned roles plus roles inherited
@@ -1936,16 +2249,34 @@ where
             return Ok(());
         }
 
-        let reason = client
-            .maintenance_reason
-            .clone()
-            .unwrap_or_else(|| "This service is currently under maintenance".to_string());
         warn!(
             "User {} denied access to client {} (maintenance mode)",
             username, client.name
         );
 
-        Err(CoreError::ClientUnderMaintenance(reason))
+        Err(Self::maintenance_denial(client))
+    }
+
+    fn maintenance_denial(client: &Client) -> CoreError {
+        let reason = client
+            .maintenance_reason
+            .clone()
+            .unwrap_or_else(|| "This service is currently under maintenance".to_string());
+
+        CoreError::ClientUnderMaintenance(reason)
+    }
+
+    fn refuse_registration_in_maintenance(client: &Client) -> Result<(), CoreError> {
+        if !client.maintenance_enabled {
+            return Ok(());
+        }
+
+        warn!(
+            "Registration refused for client {} (maintenance mode)",
+            client.name
+        );
+
+        Err(Self::maintenance_denial(client))
     }
 
     /// The SSO session an authorization code was minted against, if any.
@@ -2019,6 +2350,7 @@ where
         realm_id: RealmId,
         session_lifetime_seconds: i64,
         persistent: bool,
+        factors: &[FactorUse],
     ) -> Result<(UserSession, String), CoreError> {
         open_user_session(
             self.user_session_repository.as_ref(),
@@ -2027,6 +2359,8 @@ where
             realm_id,
             session_lifetime_seconds,
             persistent,
+            &SessionOrigin::default(),
+            factors,
         )
         .await
     }
@@ -2099,6 +2433,19 @@ where
         // check it is still alive. Absent for flows that establish no session.
         claims.sid = input.session_id;
 
+        if let Some(authentication) = &input.authentication {
+            claims.additional_claims.remove("amr");
+            claims.additional_claims.insert(
+                "acr".to_string(),
+                serde_json::Value::String(authentication.acr.clone()),
+            );
+            if !authentication.amr.is_empty() {
+                claims
+                    .additional_claims
+                    .insert("amr".to_string(), serde_json::json!(authentication.amr));
+            }
+        }
+
         let jwt = encode_token_with_key(&claims, claims.exp.unwrap_or(0), &key)
             .instrument(info_span!("auth.create_jwt.sign_access"))
             .await
@@ -2120,6 +2467,18 @@ where
                     input.id_token_lifetime,
                 );
                 id_claims.auth_time = input.auth_time;
+                if let Some(authentication) = &input.authentication {
+                    id_claims.additional_claims.remove("acr");
+                    id_claims.additional_claims.remove("amr");
+                    id_claims.acr = Some(authentication.acr.clone());
+                    id_claims.amr = (!authentication.amr.is_empty()).then(|| {
+                        authentication
+                            .amr
+                            .iter()
+                            .map(|amr| amr.to_string())
+                            .collect()
+                    });
+                }
                 Some(
                     encode_token_with_key(&id_claims, id_claims.exp, &key)
                         .instrument(info_span!("auth.create_jwt.sign_id"))
@@ -2137,31 +2496,23 @@ where
         })
     }
 
-    // Persist access tokens so backend services can introspect/revoke them immediately.
-    async fn persist_access_token(
+    async fn record_participant(
         &self,
-        signed: &SignedAccessToken,
+        claims: &JwtClaim,
         realm_id: RealmId,
     ) -> Result<(), CoreError> {
-        let token_hash = format!("{:x}", Sha256::digest(signed.jwt.token.as_bytes()));
-        let claims =
-            serde_json::to_value(&signed.claims).map_err(|_| CoreError::InternalServerError)?;
-        let expires_at = signed
-            .claims
-            .exp
-            .and_then(|exp| Utc.timestamp_opt(exp, 0).single());
+        let Some(session_id) = claims.sid else {
+            return Ok(());
+        };
 
         self.access_token_repository
-            .create(
-                token_hash,
-                Some(signed.claims.jti),
-                signed.claims.sub,
+            .record_session_participant(
                 realm_id,
-                expires_at,
-                claims,
+                session_id,
+                claims.azp.clone(),
+                claims.iss.clone(),
             )
             .await
-            .map(|_| ())
             .map_err(|_| CoreError::InternalServerError)
     }
 
@@ -2193,6 +2544,20 @@ where
         user_roles: &[Role],
         input: GenerateTokenInput,
     ) -> Result<(Jwt, Jwt, Option<Jwt>), CoreError> {
+        let plan = RefreshPlan::new(self.refresh_token_format, input.refresh_token_lifetime)?;
+
+        self.mint_token_set(client_scopes, user_roles, input, plan, RefreshRow::Insert)
+            .await
+    }
+
+    async fn mint_token_set(
+        &self,
+        client_scopes: &ClientScopeSet,
+        user_roles: &[Role],
+        input: GenerateTokenInput,
+        plan: RefreshPlan,
+        refresh_row: RefreshRow,
+    ) -> Result<(Jwt, Jwt, Option<Jwt>), CoreError> {
         let signed = self
             .sign_access_token(
                 client_scopes,
@@ -2203,58 +2568,44 @@ where
             )
             .await?;
 
-        let mut refresh_claims = JwtClaim::new_refresh_token(
-            signed.claims.sub,
-            signed.claims.iss.clone(),
-            signed.claims.aud.clone(),
-            signed.claims.azp.clone(),
-            signed.claims.scope.clone(),
-            input.refresh_token_lifetime,
-        );
-        refresh_claims.sid = input.session_id;
+        let refresh_token = match plan.opaque_token() {
+            Some(token) => token,
+            None => {
+                let claims = plan.claims(&signed.claims, input.session_id);
+                encode_token_with_key(&claims, claims.exp.unwrap_or(0), &signed.key)
+                    .instrument(info_span!("auth.create_jwt.sign_refresh"))
+                    .await?
+            }
+        };
 
-        // When the caller has already persisted the refresh token row (rotation path),
-        // override the jti so the signed JWT matches the DB record exactly.
-        if let Some(override_jti) = input.refresh_jti_override {
-            refresh_claims.jti = override_jti;
-        }
-
-        let refresh_token = encode_token_with_key(
-            &refresh_claims,
-            refresh_claims.exp.unwrap_or(0),
-            &signed.key,
-        )
-        .instrument(info_span!("auth.create_jwt.sign_refresh"))
-        .await?;
-        let refresh_token_expires_at = Utc
-            .timestamp_opt(refresh_token.expires_at, 0)
-            .single()
-            .ok_or(CoreError::InternalServerError)?;
-
-        let persist_access = self.persist_access_token(&signed, input.realm.id());
-
-        // When rotating, the refresh token DB row is already committed by `rotate()`.
-        // Skip re-inserting it; only persist the new access token.
-        if input.refresh_jti_override.is_some() {
-            persist_access
-                .instrument(info_span!("auth.create_jwt.persist"))
-                .await?;
-        } else {
-            let persist_refresh = async {
-                self.refresh_token_repository
-                    .create(
-                        refresh_claims.jti,
-                        input.user_id,
-                        Some(refresh_token_expires_at),
-                        input.session_id,
-                        input.resource.clone(),
-                    )
-                    .await
-                    .map_err(|_| CoreError::InternalServerError)
-            };
-            async { tokio::try_join!(persist_access, persist_refresh) }
-                .instrument(info_span!("auth.create_jwt.persist"))
-                .await?;
+        match refresh_row {
+            RefreshRow::AlreadyStored => {}
+            RefreshRow::Insert => {
+                let persist_access = self.record_participant(&signed.claims, input.realm.id());
+                let refresh_token_expires_at = Utc
+                    .timestamp_opt(refresh_token.expires_at, 0)
+                    .single()
+                    .ok_or(CoreError::InternalServerError)?;
+                let persist_refresh = async {
+                    self.refresh_token_repository
+                        .create(
+                            plan.jti,
+                            input.user_id,
+                            Some(refresh_token_expires_at),
+                            input.session_id,
+                            input.resource.clone(),
+                            plan.hash(),
+                            Some(input.client_id.clone()),
+                            signed.claims.scope.clone(),
+                            bound_thumbprint(input.confirmation.as_ref()),
+                        )
+                        .await
+                        .map_err(|_| CoreError::InternalServerError)
+                };
+                async { tokio::try_join!(persist_access, persist_refresh) }
+                    .instrument(info_span!("auth.create_jwt.persist"))
+                    .await?;
+            }
         }
 
         Ok((signed.jwt, refresh_token, signed.id_token))
@@ -2298,10 +2649,11 @@ where
             refresh_token_lifetime: 0,
             id_token_lifetime: 0,
             nonce: None,
-            refresh_jti_override: None,
             session_id: None,
             auth_time: None,
+            authentication: None,
             resource: None,
+            confirmation: None,
         };
 
         let client_scopes = self
@@ -2319,8 +2671,9 @@ where
         Ok(assembled.access_claims.additional_claims)
     }
 
-    /// Sign `claims` as a lone access token (no refresh or ID token) and
-    /// persist it so it can be introspected and revoked like any other.
+    /// Sign `claims` as a lone access token (no refresh or ID token), recording
+    /// its client as a participant of the session it is bound to. The token itself
+    /// is not stored: revoking it by hash records it on demand.
     pub(crate) async fn issue_access_token(
         &self,
         realm_id: RealmId,
@@ -2334,37 +2687,61 @@ where
 
         let jwt = encode_token_with_key(&claims, claims.exp.unwrap_or(0), &jwt_key_pair).await?;
 
-        let access_token_hash = format!("{:x}", Sha256::digest(jwt.token.as_bytes()));
-        let access_token_claims =
-            serde_json::to_value(&claims).map_err(|_| CoreError::InternalServerError)?;
-        let access_token_expires_at = claims
-            .exp
-            .and_then(|exp| Utc.timestamp_opt(exp, 0).single());
-
-        self.access_token_repository
-            .create(
-                access_token_hash,
-                Some(claims.jti),
-                claims.sub,
-                realm_id,
-                access_token_expires_at,
-                access_token_claims,
-            )
-            .await
-            .map_err(|_| CoreError::InternalServerError)?;
+        self.record_participant(&claims, realm_id).await?;
 
         Ok(jwt)
     }
 
+    /// The live session a token names, if it names one.
+    async fn ensure_session_binding(
+        &self,
+        claimed_sid: Option<Uuid>,
+        realm_id: RealmId,
+    ) -> Result<Option<UserSession>, CoreError> {
+        let session = match claimed_sid {
+            Some(sid) => self
+                .user_session_repository
+                .find_by_id(sid)
+                .await
+                .map_err(|e| {
+                    warn!(session_id = %sid, error = ?e, "Failed to load the session backing a token");
+                    CoreError::InternalServerError
+                })?
+                .map(Unscoped::across_realms),
+            None => None,
+        };
+
+        validate_session_binding(claimed_sid, session.as_ref(), realm_id, Utc::now())?;
+
+        Ok(session)
+    }
+
     #[instrument(skip(self, token))]
     async fn verify_token(&self, token: String, realm_id: RealmId) -> Result<JwtClaim, CoreError> {
+        self.verify_token_and_session(token, realm_id)
+            .await
+            .map(|(claims, _)| claims)
+    }
+
+    /// [`Self::verify_token`], also handing back the session the token names.
+    async fn verify_token_and_session(
+        &self,
+        token: String,
+        realm_id: RealmId,
+    ) -> Result<(JwtClaim, Option<UserSession>), CoreError> {
         let mut validation = Validation::new(jsonwebtoken::Algorithm::RS256);
 
-        let jwt_key_pair = self
+        let kid = jsonwebtoken::decode_header(&token)
+            .map_err(|e| CoreError::TokenValidationError(format!("{:?}: {}", e.kind(), e)))?
+            .kid;
+        let key_set = self
             .keystore_repository
-            .get_or_generate_key(realm_id)
+            .get_key_set(realm_id)
             .await
             .map_err(|_| CoreError::InternalServerError)?;
+        let jwt_key_pair = key_set
+            .verification_key(kid.as_deref(), Utc::now())
+            .ok_or_else(|| CoreError::TokenValidationError("unknown signing key".to_string()))?;
 
         validation.validate_aud = false;
         let token_data =
@@ -2379,32 +2756,21 @@ where
             return Err(CoreError::ExpiredToken);
         }
 
-        let session = match token_data.claims.sid {
-            Some(sid) => self
-                .user_session_repository
-                .find_by_id(sid)
-                .await
-                .map_err(|e| {
-                    warn!(session_id = %sid, error = ?e, "Failed to load the session backing a token");
-                    CoreError::InternalServerError
-                })?
-                .map(Unscoped::across_realms),
-            None => None,
-        };
-
-        validate_session_binding(
-            token_data.claims.sid,
-            session.as_ref(),
-            realm_id,
-            Utc::now(),
-        )?;
+        let session = self
+            .ensure_session_binding(token_data.claims.sid, realm_id)
+            .await?;
 
         // Enforce immediate revocation: of this token, or of all the user's tokens.
         if token_data.claims.typ == ClaimsTyp::Bearer {
-            let token_hash = format!("{:x}", Sha256::digest(token.as_bytes()));
+            let token_hash = hex::encode(Sha256::digest(token.as_bytes()));
             if self
                 .access_token_repository
-                .is_revoked(token_hash, token_data.claims.sub, token_data.claims.iat)
+                .is_revoked(
+                    token_hash,
+                    token_data.claims.sub,
+                    token_data.claims.sid,
+                    token_data.claims.iat,
+                )
                 .await
                 .map_err(|_| CoreError::InternalServerError)?
             {
@@ -2412,7 +2778,7 @@ where
             }
         }
 
-        Ok(token_data.claims)
+        Ok((token_data.claims, session))
     }
 
     async fn refuse_login_identifier_collision(
@@ -2452,10 +2818,13 @@ where
         Ok(())
     }
 
+    /// `login` is the authorization request the step would complete: a level
+    /// it asked for and its factors do not reach yet holds the user to MFA.
     async fn resolve_pending_auth_step(
         &self,
         user: &User,
         scope: &RealmScope,
+        login: Option<&AuthSession>,
     ) -> Result<(Option<PendingAuthStep>, Vec<Role>), CoreError> {
         let credentials = self
             .credential_repository
@@ -2470,6 +2839,13 @@ where
             .map_err(|_| CoreError::InternalServerError)?;
 
         let realm_settings = self.realm_settings_of(scope).await.ok();
+        let requested_level = login.and_then(|login| {
+            let default_map = AcrLoaMap::default();
+            let map = realm_settings
+                .as_deref()
+                .map_or(&default_map, |settings| &settings.acr_loa_map);
+            login.level_still_owed(user.id, map)
+        });
 
         let pending_step = mfa_policy::pending_auth_step(
             &user.required_actions,
@@ -2479,6 +2855,7 @@ where
                 .iter()
                 .any(|credential| matches!(credential.credential_type, CredentialType::Otp)),
             credentials.iter().any(|credential| credential.temporary),
+            requested_level,
         );
 
         Ok((pending_step, user_roles))
@@ -2488,8 +2865,15 @@ where
         &self,
         token: String,
         realm_id: RealmId,
-    ) -> Result<(JwtClaim, crate::domain::jwt::entities::RefreshToken), CoreError> {
-        let claims = self.verify_token(token, realm_id).await?;
+    ) -> Result<
+        (
+            JwtClaim,
+            crate::domain::jwt::entities::RefreshToken,
+            Option<UserSession>,
+        ),
+        CoreError,
+    > {
+        let (claims, session) = self.verify_token_and_session(token, realm_id).await?;
 
         let refresh_token = self
             .refresh_token_repository
@@ -2506,7 +2890,7 @@ where
             return Err(CoreError::ExpiredToken);
         }
 
-        Ok((claims, refresh_token))
+        Ok((claims, refresh_token, session))
     }
 
     /// Resolve the final scope string for a given client and requested scope.
@@ -2637,7 +3021,7 @@ where
             &client,
             params.realm.id(),
             params.redirect_uri.as_deref(),
-            params.client_secret.as_deref(),
+            params.client_proof,
             Utc::now(),
         )?;
 
@@ -2671,7 +3055,7 @@ where
             }
             (None, _) if params.code_verifier.is_some() => {
                 warn!(client_id = %params.client_id, "Refused a code_verifier for a code issued without PKCE");
-                return Err(CoreError::InvalidCodeVerifier);
+                return Err(CoreError::CodeVerifierWithoutChallenge);
             }
             (None, _) => {}
         }
@@ -2708,8 +3092,9 @@ where
             return Err(CoreError::UserDisabled);
         }
 
-        let (pending_step, user_roles) =
-            self.resolve_pending_auth_step(&user, &params.realm).await?;
+        let (pending_step, user_roles) = self
+            .resolve_pending_auth_step(&user, &params.realm, None)
+            .await?;
 
         if let Err(error) = refuse_token_issuance_when_actions_pending(pending_step.as_ref()) {
             warn!(
@@ -2743,11 +3128,33 @@ where
         let user_session = match bound_session {
             Some(session) => session,
             None => {
-                self.create_user_session(user.id, params.realm.id(), lifetimes.refresh_token, false)
-                    .await?
-                    .0
+                self.create_user_session(
+                    user.id,
+                    params.realm.id(),
+                    lifetimes.refresh_token,
+                    false,
+                    &auth_session.factors_of(user.id),
+                )
+                .await?
+                .0
             }
         };
+
+        // An essential `acr` is met or the request fails (OIDC Core 5.5.1.1):
+        // the session may have re-authenticated with fewer factors since.
+        if auth_session.acr_essential
+            && !auth_session.acr_request().is_satisfied_by(
+                &realm_settings.acr_loa_map,
+                LevelOfAssurance::of(&user_session.authentication_factors),
+            )
+        {
+            warn!(
+                user_id = %user_id,
+                session_id = %user_session.id,
+                "Refused a code exchange: the session no longer meets the essential acr"
+            );
+            return Err(CoreError::InvalidAuthorizationCode);
+        }
 
         let (jwt, refresh_token, id_token) = self
             .create_jwt(
@@ -2769,10 +3176,15 @@ where
                     refresh_token_lifetime: lifetimes.refresh_token,
                     id_token_lifetime: lifetimes.id_token,
                     nonce: auth_session.nonce.clone(),
-                    refresh_jti_override: None,
                     session_id: Some(user_session.id),
                     auth_time: Some(user_session.authenticated_at.timestamp()),
+                    authentication: AuthenticationContext::resolve(
+                        &user_session.authentication_factors,
+                        &realm_settings.acr_loa_map,
+                        &auth_session.acr_request(),
+                    ),
                     resource,
+                    confirmation: params.confirmation,
                 },
             )
             .await
@@ -2852,11 +3264,7 @@ where
     async fn client_credential(&self, params: GrantTypeParams) -> Result<JwtToken, CoreError> {
         let client = params.client;
 
-        authenticate_client(
-            &client,
-            params.client_secret.as_deref(),
-            ClientGrant::ClientCredentials,
-        )?;
+        authorize_client(&client, params.client_proof, ClientGrant::ClientCredentials)?;
 
         let mut id_token = IdTokenIssuance::Withheld;
         if let Some(ref scope_str) = params.scope {
@@ -2873,9 +3281,9 @@ where
             }
         }
 
-        let account = match self.service_account_cache.get(&client.id) {
-            Some(account) => account,
-            None => {
+        let account = self
+            .service_account_cache
+            .load(&client.id, || async {
                 let (user, user_roles, membership) = tokio::join!(
                     self.user_repository
                         .get_by_client_id(client.id)
@@ -2892,19 +3300,20 @@ where
                     CoreError::NotFound => CoreError::ServiceAccountNotFound,
                     _ => CoreError::InternalServerError,
                 })?;
-                let complete = user_roles.is_ok() && membership.is_ok();
+                let retention = if user_roles.is_ok() && membership.is_ok() {
+                    Retention::Keep
+                } else {
+                    Retention::Own
+                };
                 let account = Arc::new(ServiceAccount {
                     user,
                     roles: user_roles.unwrap_or_default(),
                     membership: membership.unwrap_or_default(),
                 });
-                if complete {
-                    self.service_account_cache
-                        .insert(client.id, Arc::clone(&account));
-                }
-                account
-            }
-        };
+
+                Ok::<_, CoreError>((account, retention))
+            })
+            .await?;
 
         let user = account
             .user
@@ -2952,11 +3361,12 @@ where
                     refresh_token_lifetime: lifetimes.refresh_token,
                     id_token_lifetime: lifetimes.id_token,
                     nonce: None,
-                    refresh_jti_override: None,
                     // Machine-to-machine: no user is present, so no SSO session exists.
                     session_id: None,
                     auth_time: None,
+                    authentication: None,
                     resource,
+                    confirmation: params.confirmation,
                 },
                 id_token,
                 &account.membership,
@@ -3018,6 +3428,37 @@ where
             .map(|client| client.into_inner())
     }
 
+    async fn resumable_registration_flow(
+        &self,
+        scope: &RealmScope,
+        session_code: Option<Uuid>,
+    ) -> Result<Option<(AuthSession, Client)>, CoreError> {
+        let Some(session_code) = session_code else {
+            return Ok(None);
+        };
+
+        let Ok(unscoped_session) = self
+            .auth_session_repository
+            .get_by_session_code(session_code)
+            .await
+        else {
+            return Ok(None);
+        };
+
+        let Ok(scoped_session) = unscoped_session.in_realm(scope) else {
+            return Ok(None);
+        };
+
+        if !auth_session_can_resume(scoped_session.get(), scope.id(), Utc::now()) {
+            return Ok(None);
+        }
+
+        let auth_session = scoped_session.into_inner();
+        let client = self.client_of_session(scope, &auth_session).await?;
+
+        Ok(Some((auth_session, client)))
+    }
+
     async fn realm_settings_of<'s>(
         &self,
         scope: &'s RealmScope,
@@ -3039,6 +3480,7 @@ where
         client: &'c Client,
         username: &str,
         password: &str,
+        requested_level: Option<LevelOfAssurance>,
     ) -> Result<VerifiedLogin<'c>, CoreError> {
         let realm_id = scope.id();
         let settings = self.realm_settings_of(scope).await.ok();
@@ -3062,17 +3504,12 @@ where
             return Err(CoreError::InvalidPassword);
         };
 
-        if !user.enabled {
-            self.record_login_failure(realm_id, Some(user.id), "user_disabled")
-                .await;
-            return Err(CoreError::UserDisabled);
-        }
-
         let now = Utc::now();
         if user.is_locked(now) {
             self.record_login_failure(realm_id, Some(user.id), "account_locked")
                 .await;
-            return Err(CoreError::AccountLocked);
+            let _ = self.hasher_repository.hash_password(password).await;
+            return Err(CoreError::InvalidPassword);
         }
 
         let federated_by = user.federation_provider_id;
@@ -3120,6 +3557,12 @@ where
             return Err(CoreError::InvalidPassword);
         }
 
+        if !context.user.enabled {
+            self.record_login_failure(realm_id, Some(context.user.id), "user_disabled")
+                .await;
+            return Err(CoreError::UserDisabled);
+        }
+
         self.enforce_maintenance_mode(realm_id, client, context.user.id, &context.user.username)
             .await?;
 
@@ -3128,7 +3571,7 @@ where
             .get_user_roles(context.user.id)
             .await
             .map_err(|_| CoreError::InternalServerError)?;
-        let pending_step = context.pending_step(settings, &roles);
+        let pending_step = context.pending_step(settings, &roles, requested_level);
 
         Ok(VerifiedLogin {
             context,
@@ -3240,17 +3683,13 @@ where
         let password = params.password.ok_or(CoreError::InternalServerError)?;
         let client = params.client;
 
-        authenticate_client(
-            &client,
-            params.client_secret.as_deref(),
-            ClientGrant::Password,
-        )?;
+        authorize_client(&client, params.client_proof, ClientGrant::Password)?;
         let resource = self
             .direct_grant_resource(&params.realm, params.resource.as_deref())
             .await?;
 
         let login = self
-            .verify_login(&params.realm, &client, &username, &password)
+            .verify_login(&params.realm, &client, &username, &password, None)
             .instrument(info_span!("auth.password.verify_login"))
             .await
             .map_err(|error| match error {
@@ -3284,8 +3723,20 @@ where
         let lifetimes = TokenLifetimes::resolve(realm_settings, &client);
 
         let (user_session, _) = self
-            .create_user_session(user.id, params.realm.id(), lifetimes.refresh_token, false)
+            .create_user_session(
+                user.id,
+                params.realm.id(),
+                lifetimes.refresh_token,
+                false,
+                &[FactorUse::now(AuthenticationFactor::Password)],
+            )
             .await?;
+
+        let authentication = AuthenticationContext::resolve(
+            &user_session.authentication_factors,
+            &realm_settings.acr_loa_map,
+            &AcrRequest::default(),
+        );
 
         let (jwt, refresh_token, id_token) = self
             .create_jwt(
@@ -3307,10 +3758,11 @@ where
                     refresh_token_lifetime: lifetimes.refresh_token,
                     id_token_lifetime: lifetimes.id_token,
                     nonce: None,
-                    refresh_jti_override: None,
                     session_id: Some(user_session.id),
                     auth_time: Some(user_session.authenticated_at.timestamp()),
+                    authentication,
                     resource,
+                    confirmation: params.confirmation,
                 },
             )
             .instrument(info_span!("auth.password.create_jwt"))
@@ -3330,14 +3782,230 @@ where
     }
 
     async fn refresh_token(&self, params: GrantTypeParams) -> Result<JwtToken, CoreError> {
-        let token_str = params.refresh_token.ok_or(CoreError::InvalidRefreshToken)?;
+        let presented = params
+            .refresh_token
+            .as_deref()
+            .ok_or(CoreError::InvalidRefreshToken)?;
 
-        let (claims, stored) = self
+        match PresentedRefreshToken::parse(presented) {
+            Ok(PresentedRefreshToken::Opaque(token)) => {
+                self.refresh_with_opaque_token(&token, params).await
+            }
+            Ok(PresentedRefreshToken::Legacy(token)) => {
+                self.refresh_with_legacy_token(token, params).await
+            }
+            Err(_) => Err(CoreError::InvalidGrant(
+                "The refresh token is invalid.".to_string(),
+            )),
+        }
+    }
+
+    async fn revoke_family_then(&self, family_id: Uuid, error: CoreError) -> CoreError {
+        match self.refresh_token_repository.revoke_family(family_id).await {
+            Ok(()) => error,
+            Err(_) => CoreError::InternalServerError,
+        }
+    }
+
+    async fn refusal_for_unconsumed_refresh_token(
+        &self,
+        hash: RefreshTokenHash,
+        binding: &RefreshBinding,
+    ) -> CoreError {
+        match self.refresh_token_repository.get_by_hash(hash).await {
+            Ok(Some(stored)) if !binding.allows(stored.certificate_thumbprint.as_deref()) => {
+                CoreError::InvalidGrant(
+                    "This refresh token is bound to another certificate.".to_string(),
+                )
+            }
+            Ok(Some(stored)) if !stored.status.is_active() => {
+                warn!(
+                    family_id = %stored.family_id,
+                    status = stored.status.as_str(),
+                    "refresh token reuse detected — revoking family"
+                );
+                self.revoke_family_then(
+                    stored.family_id,
+                    CoreError::InvalidGrant(
+                        "This refresh token has already been used.".to_string(),
+                    ),
+                )
+                .await
+            }
+            Ok(_) => CoreError::InvalidGrant("The refresh token is invalid.".to_string()),
+            Err(_) => CoreError::InternalServerError,
+        }
+    }
+
+    async fn refresh_with_opaque_token(
+        &self,
+        token: &OpaqueRefreshToken,
+        params: GrantTypeParams,
+    ) -> Result<JwtToken, CoreError> {
+        let client = params.client;
+
+        authorize_client(&client, params.client_proof, ClientGrant::RefreshToken)?;
+
+        let settings = self.realm_settings_of(&params.realm).await?;
+        let lifetimes = TokenLifetimes::resolve(&settings, &client);
+        let plan = RefreshPlan::new(self.refresh_token_format, lifetimes.refresh_token)?;
+        let hash = token.hash();
+
+        let binding = refresh_binding(&client, params.presented_certificate.as_ref());
+
+        if params.resource.is_some()
+            && let Some(stored) = self
+                .refresh_token_repository
+                .get_by_hash(hash)
+                .await
+                .map_err(|_| CoreError::InternalServerError)?
+        {
+            effective_refresh_resource(
+                stored.resource.as_deref(),
+                params.resource.as_deref(),
+                &settings.allowed_resources,
+            )?;
+        }
+
+        let outcome = self
+            .refresh_token_repository
+            .consume_and_rotate(
+                hash,
+                &params.client_id,
+                RefreshTokenSuccessor {
+                    jti: plan.jti,
+                    expires_at: Some(plan.expires_at),
+                    token_hash: plan.hash(),
+                    certificate_thumbprint: bound_thumbprint(params.confirmation.as_ref()),
+                },
+                binding.clone(),
+            )
+            .await
+            .map_err(|_| CoreError::InternalServerError)?;
+
+        let ConsumeOutcome::Rotated {
+            consumed,
+            successor,
+        } = outcome
+        else {
+            return Err(self
+                .refusal_for_unconsumed_refresh_token(hash, &binding)
+                .await);
+        };
+        let family_id = consumed.family_id;
+
+        let session = match self
+            .ensure_session_binding(consumed.session_id, params.realm.id())
+            .await
+        {
+            Ok(session) => session,
+            Err(error @ CoreError::SessionRevoked) => {
+                return Err(self
+                    .revoke_family_then(family_id, revoked_session_is_an_invalid_grant(error))
+                    .await);
+            }
+            Err(error) => return Err(error),
+        };
+
+        let resource = match effective_refresh_resource(
+            consumed.resource.as_deref(),
+            params.resource.as_deref(),
+            &settings.allowed_resources,
+        ) {
+            Ok(resource) => resource,
+            Err(error) => return Err(self.revoke_family_then(family_id, error).await),
+        };
+
+        let user = self
+            .user_repository
+            .get_by_id_without_relations(consumed.user_id)
+            .await
+            .map_err(|_| CoreError::InternalServerError)?;
+        let user = match user.in_realm(&params.realm) {
+            Ok(user) => user.into_inner(),
+            Err(_) => {
+                return Err(self
+                    .revoke_family_then(
+                        family_id,
+                        CoreError::InvalidGrant("The refresh token is invalid.".to_string()),
+                    )
+                    .await);
+            }
+        };
+
+        if !user.enabled {
+            return Err(self
+                .revoke_family_then(family_id, CoreError::UserDisabled)
+                .await);
+        }
+
+        let client_scopes = self
+            .scope_mapping_repository
+            .get_scope_set(client.id)
+            .await?;
+        let user_roles = self
+            .user_role_repository
+            .get_user_roles(user.id)
+            .await
+            .unwrap_or_default();
+
+        let authentication = session_authentication(session.as_ref(), &settings.acr_loa_map);
+        let realm_id = Uuid::from(params.realm.id());
+        let user_id = user.id;
+        let session_id = consumed.session_id;
+
+        let (jwt, refresh_token, id_token) = self
+            .mint_token_set(
+                &client_scopes,
+                &user_roles,
+                GenerateTokenInput {
+                    base_url: params.base_url,
+                    client_id: params.client_id,
+                    client_uuid: client.id,
+                    email: user.email.clone().unwrap_or_default(),
+                    email_verified: user.email_verified,
+                    firstname: user.firstname.clone().unwrap_or_default(),
+                    lastname: user.lastname.clone().unwrap_or_default(),
+                    realm: params.realm,
+                    user_id: user.id,
+                    username: user.username,
+                    scope: consumed.scope,
+                    access_token_lifetime: lifetimes.access_token,
+                    refresh_token_lifetime: lifetimes.refresh_token,
+                    id_token_lifetime: lifetimes.id_token,
+                    nonce: None,
+                    session_id: consumed.session_id,
+                    auth_time: None,
+                    authentication,
+                    resource,
+                    confirmation: params.confirmation,
+                },
+                plan,
+                RefreshRow::AlreadyStored,
+            )
+            .await?;
+
+        trace_refreshed_tokens(realm_id, client.id, user_id, session_id);
+
+        Ok(JwtToken::new(
+            jwt.token,
+            "Bearer".to_string(),
+            refresh_token.token,
+            Self::expires_in_from(jwt.expires_at),
+            Self::expires_in_from(successor.expires_at.map(|dt| dt.timestamp()).unwrap_or(0)),
+            None,
+            id_token.map(|token| token.token),
+        ))
+    }
+
+    async fn refresh_with_legacy_token(
+        &self,
+        token_str: String,
+        params: GrantTypeParams,
+    ) -> Result<JwtToken, CoreError> {
+        let (claims, stored, session) = self
             .verify_refresh_token(token_str, params.realm.id())
             .await
-            // A refresh presented against a revoked or expired session is a
-            // grant failure, not an authentication failure: RFC 6749 §5.2 asks
-            // the token endpoint for `400 invalid_grant`.
             .map_err(revoked_session_is_an_invalid_grant)?;
 
         if claims.typ != ClaimsTyp::Refresh {
@@ -3351,13 +4019,13 @@ where
 
         let client = params.client;
 
-        authenticate_client(
-            &client,
-            params.client_secret.as_deref(),
-            ClientGrant::RefreshToken,
+        authorize_client(&client, params.client_proof, ClientGrant::RefreshToken)?;
+
+        ensure_refresh_binding(
+            stored.certificate_thumbprint.as_deref(),
+            &refresh_binding(&client, params.presented_certificate.as_ref()),
         )?;
 
-        // Reuse detection: rotated or revoked tokens trigger family revocation.
         if !stored.status.is_active() {
             warn!(
                 family_id = %stored.family_id,
@@ -3373,21 +4041,16 @@ where
             ));
         }
 
-        let allowed_resources = self
-            .realm_repository
-            .get_realm_settings(params.realm.id())
-            .await?
-            .map(|settings| settings.allowed_resources)
-            .unwrap_or_default();
+        let settings = self.realm_settings_of(&params.realm).await?;
         let resource = effective_refresh_resource(
             stored.resource.as_deref(),
             params.resource.as_deref(),
-            &allowed_resources,
+            &settings.allowed_resources,
         )?;
 
         let user = self
             .user_repository
-            .get_by_id(claims.sub)
+            .get_by_id_without_relations(claims.sub)
             .await
             .map_err(|_| CoreError::InternalServerError)?
             .in_realm(&params.realm)
@@ -3398,7 +4061,7 @@ where
             return Err(CoreError::UserDisabled);
         }
 
-        let lifetimes = self.resolve_token_lifetimes(&params.realm, &client).await?;
+        let lifetimes = TokenLifetimes::resolve(&settings, &client);
 
         let client_scopes = self
             .scope_mapping_repository
@@ -3410,30 +4073,28 @@ where
             .await
             .unwrap_or_default();
 
-        let new_refresh_jti = Uuid::new_v4();
-        let new_refresh_expires_at = {
-            let ts = Utc::now().timestamp() + lifetimes.refresh_token;
-            Utc.timestamp_opt(ts, 0)
-                .single()
-                .ok_or(CoreError::InternalServerError)?
-        };
+        let plan = RefreshPlan::new(self.refresh_token_format, lifetimes.refresh_token)?;
+        let authentication = session_authentication(session.as_ref(), &settings.acr_loa_map);
 
-        // Atomic conditional rotate: marks old token as 'rotated' and mints successor.
         let outcome = self
             .refresh_token_repository
             .rotate(
                 stored.id,
-                new_refresh_jti,
+                stored.jti,
+                plan.jti,
                 user.id,
                 stored.family_id,
-                Some(new_refresh_expires_at),
+                Some(plan.expires_at),
+                plan.hash(),
+                Some(params.client_id.clone()),
+                claims.scope.clone(),
+                bound_thumbprint(params.confirmation.as_ref()),
             )
             .await
             .map_err(|_| CoreError::InternalServerError)?;
 
         match outcome {
             RotateOutcome::Conflict => {
-                // A concurrent request already rotated this token — fail safe.
                 warn!(
                     family_id = %stored.family_id,
                     "concurrent refresh token rotation detected — revoking family"
@@ -3447,11 +4108,12 @@ where
                 ))
             }
             RotateOutcome::Rotated(new_stored) => {
-                // `rotate()` already committed the successor refresh token row.
-                // Pass its jti as an override so `create_jwt` signs a matching JWT
-                // without inserting a duplicate DB row.
-                let (jwt, rotated_refresh_jwt, id_token) = self
-                    .create_jwt(
+                let realm_id = Uuid::from(params.realm.id());
+                let user_id = user.id;
+                let session_id = claims.sid;
+
+                let (jwt, rotated_refresh_token, id_token) = self
+                    .mint_token_set(
                         &client_scopes,
                         &user_roles,
                         GenerateTokenInput {
@@ -3470,16 +4132,18 @@ where
                             refresh_token_lifetime: lifetimes.refresh_token,
                             id_token_lifetime: lifetimes.id_token,
                             nonce: None,
-                            refresh_jti_override: Some(new_stored.jti),
-                            // Carry the session binding across rotation, otherwise a
-                            // single refresh would silently detach the token pair from
-                            // its session and make it immune to revocation.
                             session_id: claims.sid,
                             auth_time: None,
+                            authentication,
                             resource,
+                            confirmation: params.confirmation,
                         },
+                        plan,
+                        RefreshRow::AlreadyStored,
                     )
                     .await?;
+
+                trace_refreshed_tokens(realm_id, client.id, user_id, session_id);
 
                 let id_token_value = id_token.map(|t| t.token);
                 let refresh_expires_in = Self::expires_in_from(
@@ -3489,7 +4153,7 @@ where
                 Ok(JwtToken::new(
                     jwt.token,
                     "Bearer".to_string(),
-                    rotated_refresh_jwt.token,
+                    rotated_refresh_token.token,
                     Self::expires_in_from(jwt.expires_at),
                     refresh_expires_in,
                     None,
@@ -3522,6 +4186,7 @@ where
         &self,
         params: CredentialsAuthParams,
         auth_session: AuthSession,
+        origin: &SessionOrigin,
     ) -> Result<AuthenticateOutput, CoreError> {
         let flow_id = auth_session.compass_flow_id.map(FlowId);
         let step_start = Utc::now();
@@ -3569,29 +4234,27 @@ where
             auth_session.remember_me = params.remember_me;
         }
 
-        self.determine_next_step(
-            auth_result,
-            params.session_code,
-            auth_session,
-            &params.realm,
-            &params.webapp_base_url,
-            &client,
-        )
-        .await
+        self.determine_next_step(auth_result, auth_session, &params, &client, origin.clone())
+            .await
     }
 
     async fn determine_next_step(
         &self,
         auth_result: AuthenticationResult,
-        session_code: Uuid,
-        auth_session: AuthSession,
-        scope: &RealmScope,
-        webapp_base_url: &str,
+        mut auth_session: AuthSession,
+        params: &CredentialsAuthParams,
         client: &Client,
+        origin: SessionOrigin,
     ) -> Result<AuthenticateOutput, CoreError> {
+        let scope = &params.realm;
+        let session_code = params.session_code;
+        let webapp_base_url = params.webapp_base_url.as_str();
         let flow_id = auth_session.compass_flow_id.map(FlowId);
+        let password = VerifiedFactor::now(auth_result.user_id, AuthenticationFactor::Password);
+        auth_session.verified_factors.push(password);
 
         if !auth_result.required_actions.is_empty() {
+            self.keep_for_next_step(session_code, password).await?;
             return Ok(AuthenticateOutput::requires_actions(
                 auth_result.user_id,
                 auth_result.required_actions,
@@ -3604,6 +4267,7 @@ where
         if has_otp_credentials {
             // No step here: the challenge is only being handed to the user. Whether
             // they pass it is decided in `challenge_otp`, which records the outcome.
+            self.keep_for_next_step(session_code, password).await?;
             let token = auth_result.token.ok_or(CoreError::InternalServerError)?;
             let email = self
                 .user_repository
@@ -3636,6 +4300,7 @@ where
             )
             .await?
         {
+            self.keep_for_next_step(session_code, password).await?;
             return Ok(output);
         }
 
@@ -3643,11 +4308,30 @@ where
             auth_result.user_id,
             session_code,
             auth_session,
-            SsoSessionBinding::Open,
+            Finalization {
+                binding: SsoSessionBinding::Open,
+                origin,
+            },
             scope,
             client,
         )
         .await
+    }
+
+    /// Persist a factor for the step that will finish the login. A login
+    /// finished in the same request hands it to its session directly.
+    async fn keep_for_next_step(
+        &self,
+        session_code: Uuid,
+        factor: VerifiedFactor,
+    ) -> Result<(), CoreError> {
+        self.auth_session_repository
+            .record_verified_factor(session_code, factor)
+            .await
+            .map_err(|e| {
+                warn!(error = ?e, "Failed to record a factor on the login");
+                CoreError::InternalServerError
+            })
     }
 
     async fn consent_scope_view(
@@ -3962,8 +4646,15 @@ where
             None => SsoSessionBinding::Open,
         };
 
-        self.finalize_authentication(user_id, session_code, auth_session, binding, scope, &client)
-            .await
+        self.finalize_authentication(
+            user_id,
+            session_code,
+            auth_session,
+            binding.into(),
+            scope,
+            &client,
+        )
+        .await
     }
 
     async fn finalize_authentication(
@@ -3971,11 +4662,15 @@ where
         user_id: Uuid,
         session_code: Uuid,
         auth_session: AuthSession,
-        sso_session: SsoSessionBinding,
+        finalization: Finalization,
         scope: &RealmScope,
         client: &Client,
     ) -> Result<AuthenticateOutput, CoreError> {
         let authorization_code = generate_random_string();
+        let Finalization {
+            binding: sso_session,
+            origin,
+        } = finalization;
 
         let (sso_session, sso_cookie) = match sso_session {
             SsoSessionBinding::Resume { session, cookie } => {
@@ -3993,8 +4688,12 @@ where
                     auth_session.reauth_session_id,
                     user_id,
                     scope,
-                    lifetimes.refresh_token,
-                    persistent,
+                    NewSession {
+                        lifetime_seconds: lifetimes.refresh_token,
+                        persistent,
+                        origin: &origin,
+                    },
+                    &auth_session.factors_of(user_id),
                 )
                 .await?;
                 (session, Some(cookie))
@@ -4051,7 +4750,12 @@ where
         password: &str,
         base_url: &str,
     ) -> Result<AuthenticationResult, CoreError> {
-        let login = self.verify_login(scope, client, username, password).await?;
+        let requested_level = auth_session
+            .acr_request()
+            .required_level(&self.realm_settings_of(scope).await?.acr_loa_map);
+        let login = self
+            .verify_login(scope, client, username, password, requested_level)
+            .await?;
         let user_id = login.context.user.id;
 
         if !login.otp_challenge_follows() && login.context.user.needs_lockout_reset() {
@@ -4100,15 +4804,12 @@ where
         }
     }
 
-    /// The live SSO session a `FERRISKEY_SSO` cookie names in this realm, with
-    /// its user, refusing an expired session or a disabled account.
-    async fn load_sso_session_user(
+    async fn find_sso_session(
         &self,
         cookie: &str,
         scope: &RealmScope,
-    ) -> Result<(Scoped<UserSession>, User), CoreError> {
-        let session = self
-            .user_session_repository
+    ) -> Result<Scoped<UserSession>, CoreError> {
+        self.user_session_repository
             .find_by_sso_token_hash(&sso_token_hash(cookie))
             .await
             .map_err(|e| {
@@ -4116,8 +4817,26 @@ where
                 CoreError::InternalServerError
             })?
             .in_realm(scope)?
-            .ok_or(CoreError::SessionNotFound)?;
+            .ok_or(CoreError::SessionNotFound)
+    }
 
+    /// The live SSO session a `FERRISKEY_SSO` cookie names in this realm, with
+    /// its user, refusing an expired session or a disabled account.
+    async fn load_sso_session_user(
+        &self,
+        cookie: &str,
+        scope: &RealmScope,
+    ) -> Result<(Scoped<UserSession>, User), CoreError> {
+        let session = self.find_sso_session(cookie, scope).await?;
+
+        self.live_session_user(session, scope).await
+    }
+
+    async fn live_session_user(
+        &self,
+        session: Scoped<UserSession>,
+        scope: &RealmScope,
+    ) -> Result<(Scoped<UserSession>, User), CoreError> {
         if session.get().is_expired() {
             return Err(CoreError::SessionExpired);
         }
@@ -4140,32 +4859,28 @@ where
         Ok((session, user))
     }
 
-    async fn handle_sso_session(
+    pub(crate) async fn resumable_session(
         &self,
-        cookie: String,
+        session: Scoped<UserSession>,
+        scope: &RealmScope,
         max_age: Option<i64>,
-        scope: RealmScope,
-        auth_session: AuthSession,
-        session_code: Uuid,
-        webapp_base_url: &str,
-    ) -> Result<AuthenticateOutput, CoreError> {
+        acr_request: &AcrRequest,
+        client_id: Uuid,
+    ) -> Result<(Scoped<UserSession>, User, Client), CoreError> {
         let realm_id = scope.id();
 
-        let (session, user) = self.load_sso_session_user(&cookie, &scope).await?;
-        let user_session_id = session.get().id;
+        let (session, user) = self.live_session_user(session, scope).await?;
 
-        if let Some(max_age) = max_age
-            && (Utc::now() - session.get().authenticated_at).num_seconds() > max_age
-        {
+        if max_age_exceeded(session.get().authenticated_at, Utc::now(), max_age) {
             return Err(CoreError::ReauthenticationRequired);
         }
 
         let client = self
             .client_repository
-            .get_by_id(realm_id, auth_session.client_id)
+            .get_by_id(realm_id, client_id)
             .await
             .map_err(|_| CoreError::InvalidClient)?
-            .in_realm(&scope)
+            .in_realm(scope)
             .map_err(|_| CoreError::InvalidClient)?
             .into_inner();
 
@@ -4173,6 +4888,20 @@ where
             .await?;
 
         let realm_settings = self.realm_repository.get_realm_settings(realm_id).await?;
+
+        let default_acr_loa_map = AcrLoaMap::default();
+        let acr_loa_map = realm_settings
+            .as_ref()
+            .map_or(&default_acr_loa_map, |settings| &settings.acr_loa_map);
+        let session_level = LevelOfAssurance::of(&session.get().authentication_factors);
+        if !acr_request.is_satisfied_by(acr_loa_map, session_level) {
+            info!(
+                session_id = %session.get().id,
+                level = ?session_level,
+                "The SSO session is below the requested acr: the login must step up"
+            );
+            return Err(CoreError::ReauthenticationRequired);
+        }
 
         let user_roles = self
             .user_role_repository
@@ -4206,6 +4935,32 @@ where
             ));
         }
 
+        Ok((session, user, client))
+    }
+
+    async fn handle_sso_session(
+        &self,
+        cookie: String,
+        max_age: Option<i64>,
+        scope: RealmScope,
+        auth_session: AuthSession,
+        session_code: Uuid,
+        webapp_base_url: &str,
+    ) -> Result<AuthenticateOutput, CoreError> {
+        let realm_id = scope.id();
+
+        let session = self.find_sso_session(&cookie, &scope).await?;
+        let (session, user, client) = self
+            .resumable_session(
+                session,
+                &scope,
+                max_age,
+                &auth_session.acr_request(),
+                auth_session.client_id,
+            )
+            .await?;
+        let user_session_id = session.get().id;
+
         if let Err(e) = self
             .user_session_repository
             .update_last_seen(&session)
@@ -4230,14 +4985,44 @@ where
             .map_err(|e| warn!("Failed to record an SSO login in the audit log: {e}"))
             .ok();
 
+        self.resume_into_flow(
+            ResumedSession {
+                user_id: user.id,
+                session,
+                cookie,
+            },
+            session_code,
+            auth_session,
+            &scope,
+            &client,
+            webapp_base_url,
+        )
+        .await
+    }
+
+    async fn resume_into_flow(
+        &self,
+        resumed: ResumedSession,
+        session_code: Uuid,
+        auth_session: AuthSession,
+        scope: &RealmScope,
+        client: &Client,
+        webapp_base_url: &str,
+    ) -> Result<AuthenticateOutput, CoreError> {
+        let ResumedSession {
+            user_id,
+            session,
+            cookie,
+        } = resumed;
+
         if let Some(output) = self
             .consent_gate(
-                user.id,
+                user_id,
                 session_code,
                 &auth_session,
-                &scope,
+                scope,
                 webapp_base_url,
-                &client,
+                client,
             )
             .await?
         {
@@ -4253,17 +5038,149 @@ where
         }
 
         self.finalize_authentication(
-            user.id,
+            user_id,
             session_code,
             auth_session,
             SsoSessionBinding::Resume {
                 session: Box::new(session),
                 cookie,
-            },
-            &scope,
-            &client,
+            }
+            .into(),
+            scope,
+            client,
         )
         .await
+    }
+
+    pub(crate) async fn open_selection_auth_session(
+        &self,
+        scope: &RealmScope,
+        session_code: Uuid,
+    ) -> Result<AuthSession, CoreError> {
+        let auth_session = self
+            .auth_session_repository
+            .get_by_session_code(session_code)
+            .await
+            .map_err(|e| {
+                warn!("Failed to get auth session by session code: {:?}", e);
+                CoreError::SessionNotFound
+            })?
+            .in_realm(scope)
+            .map_err(|_| CoreError::InvalidSession)?
+            .into_inner();
+
+        if auth_session.expires_at < Utc::now() {
+            return Err(CoreError::SessionExpired);
+        }
+
+        if auth_session.user_id.is_some() && auth_session.authenticated {
+            return Err(CoreError::InvalidSession);
+        }
+
+        Ok(auth_session)
+    }
+
+    pub(crate) async fn finalize_selected_session(
+        &self,
+        scope: &RealmScope,
+        auth_session: AuthSession,
+        session_code: Uuid,
+        selected: SelectedAccount,
+        webapp_base_url: &str,
+    ) -> Result<AuthenticateOutput, CoreError> {
+        let session = self
+            .find_sso_session(&selected.new_sso_secret, scope)
+            .await?;
+        let client = self.client_of_session(scope, &auth_session).await?;
+        let rotated_secret = selected.new_sso_secret.clone();
+
+        let mut output = self
+            .resume_into_flow(
+                ResumedSession {
+                    user_id: selected.user_id,
+                    session,
+                    cookie: selected.new_sso_secret,
+                },
+                session_code,
+                auth_session,
+                scope,
+                &client,
+                webapp_base_url,
+            )
+            .await?;
+
+        if output.sso_cookie.is_none() {
+            output.sso_cookie = Some(rotated_secret);
+            output.sso_session_max_age_secs = selected.cookie_max_age;
+        }
+
+        Ok(output)
+    }
+
+    pub(crate) async fn remember_reauthentication_into(
+        &self,
+        scope: &RealmScope,
+        session_code: Uuid,
+        session_id: Uuid,
+    ) -> Result<String, CoreError> {
+        let session =
+            find_live_bound_session(self.user_session_repository.as_ref(), session_id, scope)
+                .await
+                .ok_or(CoreError::SessionNotFound)?;
+
+        let user = self
+            .user_repository
+            .get_by_id(session.user_id)
+            .await
+            .map_err(|_| CoreError::InternalServerError)?
+            .in_realm(scope)
+            .map_err(|_| CoreError::SessionNotFound)?
+            .into_inner();
+
+        self.auth_session_repository
+            .set_reauth_session(session_code, session.id)
+            .await
+            .map_err(|e| {
+                warn!(error = ?e, "Failed to remember the session to re-authenticate into");
+                CoreError::InternalServerError
+            })?;
+
+        Ok(user.username)
+    }
+
+    pub(crate) async fn session_in_scope(
+        &self,
+        scope: &RealmScope,
+        session_id: Uuid,
+    ) -> Option<UserSession> {
+        self.user_session_repository
+            .find_by_id(session_id)
+            .await
+            .ok()??
+            .in_realm(scope)
+            .ok()
+            .map(Scoped::into_inner)
+    }
+
+    pub(crate) async fn session_id_of_sso_secret(
+        &self,
+        scope: &RealmScope,
+        secret: &str,
+    ) -> Option<Uuid> {
+        self.find_sso_session(secret, scope)
+            .await
+            .ok()
+            .map(|session| session.get().id)
+    }
+
+    pub(crate) async fn client_uuid_of(&self, scope: &RealmScope, client_id: &str) -> Option<Uuid> {
+        self.client_repository
+            .get_by_client_id(client_id.to_string(), scope.id())
+            .await
+            .ok()?
+            .in_realm(scope)
+            .ok()
+            .map(|client| client.into_inner().id)
     }
 
     fn build_auth_completion(
@@ -4272,6 +5189,71 @@ where
         authorization_code: &str,
     ) -> Result<AuthCompletion, CoreError> {
         format_auth_completion(auth_session, authorization_code)
+    }
+
+    async fn introspect_opaque_refresh_token(
+        &self,
+        token: &OpaqueRefreshToken,
+        scope: &RealmScope,
+    ) -> Result<TokenIntrospectionResponse, CoreError> {
+        let inactive = TokenIntrospectionResponse {
+            active: false,
+            ..Default::default()
+        };
+
+        let stored = self
+            .refresh_token_repository
+            .get_by_hash(token.hash())
+            .await
+            .map_err(|_| CoreError::InternalServerError)?;
+
+        let Some(stored) = stored else {
+            return Ok(inactive);
+        };
+
+        if !stored.status.is_active()
+            || stored
+                .expires_at
+                .is_some_and(|expires_at| expires_at < Utc::now())
+        {
+            return Ok(inactive);
+        }
+
+        match self
+            .ensure_session_binding(stored.session_id, scope.id())
+            .await
+        {
+            Ok(_) => {}
+            Err(CoreError::SessionRevoked) => return Ok(inactive),
+            Err(error) => return Err(error),
+        }
+
+        let Ok(user) = self
+            .user_repository
+            .get_by_id_without_relations(stored.user_id)
+            .await
+        else {
+            return Ok(inactive);
+        };
+        let Ok(user) = user.in_realm(scope) else {
+            return Ok(inactive);
+        };
+        let user = user.into_inner();
+
+        Ok(TokenIntrospectionResponse {
+            active: true,
+            scope: stored.scope,
+            client_id: stored.client_id,
+            username: Some(user.username),
+            sub: Some(stored.user_id.to_string()),
+            token_type: Some("Refresh".to_string()),
+            exp: stored.expires_at.map(|expires_at| expires_at.timestamp()),
+            iat: Some(stored.created_at.timestamp()),
+            nbf: Some(stored.created_at.timestamp()),
+            jti: Some(stored.jti.to_string()),
+            realm: Some(scope.name().to_owned()),
+            ..Default::default()
+        })
     }
 
     fn claims_to_introspection_response(
@@ -4284,6 +5266,7 @@ where
             client_id: Some(claims.azp),
             username: claims.preferred_username,
             sub: Some(claims.sub.to_string()),
+            cnf: claims.cnf,
             token_type: Some(match claims.typ {
                 ClaimsTyp::Bearer => "Bearer".to_string(),
                 ClaimsTyp::Refresh => "Refresh".to_string(),
@@ -4310,11 +5293,17 @@ where
         validation.validate_aud = false;
         validation.validate_exp = false;
 
-        let jwt_key_pair = self
+        let kid = jsonwebtoken::decode_header(id_token_hint)
+            .map_err(|_| CoreError::InvalidToken)?
+            .kid;
+        let key_set = self
             .keystore_repository
-            .get_or_generate_key(realm_id)
+            .get_key_set(realm_id)
             .await
             .map_err(|_| CoreError::InternalServerError)?;
+        let jwt_key_pair = key_set
+            .verification_key(kid.as_deref(), Utc::now())
+            .ok_or(CoreError::InvalidToken)?;
 
         let token_data = jsonwebtoken::decode::<IdTokenClaims>(
             id_token_hint,
@@ -4375,6 +5364,7 @@ impl<
     LAT,
     CO,
     CM,
+    CAV,
 > LoginAdmissionPort
     for AuthServiceImpl<
         R,
@@ -4407,6 +5397,7 @@ impl<
         LAT,
         CO,
         CM,
+        CAV,
     >
 where
     R: RealmRepository,
@@ -4439,6 +5430,7 @@ where
     LAT: LoginActionTokenRepository,
     CO: ConsentDecisionRepository,
     CM: ClientMetadataResolver,
+    CAV: ClientAssertionVerifier + ClientCertificateVerifier,
 {
     async fn admit(&self, input: AdmitLoginInput) -> Result<LoginAdmission, CoreError> {
         let client = self
@@ -4511,6 +5503,7 @@ impl<
     LAT,
     CO,
     CM,
+    CAV,
 > AuthService
     for AuthServiceImpl<
         R,
@@ -4543,6 +5536,7 @@ impl<
         LAT,
         CO,
         CM,
+        CAV,
     >
 where
     R: RealmRepository,
@@ -4575,89 +5569,13 @@ where
     LAT: LoginActionTokenRepository,
     CO: ConsentDecisionRepository,
     CM: ClientMetadataResolver,
+    CAV: ClientAssertionVerifier + ClientCertificateVerifier,
 {
     async fn auth(&self, input: AuthInput) -> Result<AuthOutput, CoreError> {
         let scope = RealmScope::resolve(self.realm_repository.as_ref(), &input.realm_name).await?;
-
-        let source_ip = input
-            .ip_address
-            .as_deref()
-            .and_then(|raw| raw.parse::<IpAddr>().ok());
-
-        self.client_metadata_resolver
-            .resolve(&scope, &input.client_id, &input.redirect_uri, source_ip)
-            .await?;
-
-        let client = self
-            .client_repository
-            .get_by_client_id(input.client_id.clone(), scope.id())
-            .await?
-            .in_realm(&scope)?
-            .into_inner();
-
-        let cimd_enabled = scope
-            .realm()
-            .settings
-            .as_ref()
-            .is_some_and(|settings| settings.cimd_enabled);
-        if client.registration_source == ClientRegistrationSource::MetadataDocument && !cimd_enabled
-        {
-            warn!(
-                client_id = %input.client_id,
-                "rejecting a metadata document client: the realm has turned the feature off"
-            );
-
-            return Err(CoreError::InvalidClient);
-        }
-
+        let client = self.validate_authorization_request(&scope, &input).await?;
         let protocol = client.protocol;
-
-        if protocol != AuthProtocol::OpenIdConnect {
-            warn!(
-                client_id = %input.client_id,
-                %protocol,
-                "rejecting an authorization request: this endpoint only serves openid-connect clients"
-            );
-
-            return Err(CoreError::InvalidClient);
-        }
-
         let redirect_uri = input.redirect_uri.clone();
-
-        let client_redirect_uris = self
-            .redirect_uri_repository
-            .get_enabled_by_client_id(client.id)
-            .await?;
-
-        if !redirect_uri_matches_any(
-            client_redirect_uris.iter().map(|uri| uri.value.as_str()),
-            &redirect_uri,
-        ) {
-            return Err(CoreError::InvalidRedirectUri);
-        }
-
-        if !client.enabled {
-            return Err(CoreError::InvalidClient);
-        }
-
-        pkce_request_allowed(
-            &client,
-            input.code_challenge.as_deref(),
-            input.code_challenge_method.as_ref(),
-        )?;
-
-        if let Some(resource) = input.resource.as_deref() {
-            let allowed_resources = self
-                .realm_repository
-                .get_realm_settings(scope.id())
-                .await?
-                .map(|settings| settings.allowed_resources)
-                .unwrap_or_default();
-
-            if !resource_is_allowed(&allowed_resources, resource) {
-                return Err(CoreError::InvalidTarget);
-            }
-        }
 
         let flow_id = self.flow_recorder.start_flow(
             scope.realm(),
@@ -4667,6 +5585,7 @@ where
             input.user_agent.clone(),
         );
 
+        let acr_request = AcrRequest::parse(input.acr_values.as_deref());
         let params = AuthSessionParams {
             realm_id: scope.id(),
             client_id: client.id,
@@ -4687,6 +5606,9 @@ where
             prompt_consent: input.prompt_consent,
             issuer: input.issuer,
             resource: input.resource,
+            max_age: input.max_age,
+            acr_values: acr_request.to_param(),
+            acr_essential: input.acr_essential,
         };
         let session = self
             .auth_session_repository
@@ -4699,28 +5621,34 @@ where
 
         let login_url = format!(
             "?client_id={}&redirect_uri={}&state={}",
-            client.client_id,
-            input.redirect_uri,
-            input.state.unwrap_or_default()
+            urlencoding::encode(&client.client_id),
+            urlencoding::encode(&input.redirect_uri),
+            urlencoding::encode(&input.state.unwrap_or_default())
         );
 
-        Ok(AuthOutput { login_url, session })
+        Ok(AuthOutput {
+            login_url,
+            session,
+            registration_enabled: scope.user_registration_enabled(),
+        })
     }
 
     async fn get_certs(&self, realm_name: String) -> Result<Vec<JwkKey>, CoreError> {
         let scope = RealmScope::resolve(self.realm_repository.as_ref(), &realm_name).await?;
 
-        let jwk_keypair = self
+        let key_set = self
             .keystore_repository
-            .get_or_generate_key(scope.id())
+            .get_key_set(scope.id())
             .await
             .map_err(|_| CoreError::RealmKeyNotFound)?;
 
-        let jwk_key = jwk_keypair
-            .to_jwk_key()
-            .map_err(|e| CoreError::InvalidKey(e.to_string()))?;
-
-        Ok(vec![jwk_key])
+        key_set
+            .published_at(Utc::now())
+            .map(|key| {
+                key.to_jwk_key()
+                    .map_err(|e| CoreError::InvalidKey(e.to_string()))
+            })
+            .collect()
     }
 
     #[instrument(
@@ -4729,7 +5657,7 @@ where
             realm_name = %input.realm_name,
             client_id = %input.client_id,
             grant_type = ?input.grant_type,
-            has_client_secret = input.client_secret.is_some(),
+            has_client_credential = input.client_credential.is_present(),
             has_username = input.username.is_some(),
             has_password = input.password.is_some(),
             has_code = input.code.is_some(),
@@ -4764,11 +5692,20 @@ where
             .map_err(|_| CoreError::ClientAuthenticationFailed)?
             .into_inner();
 
-        authenticate_client(
+        let client_proof = authenticate_client(
+            self.client_assertion_verifier.as_ref(),
             &client,
-            input.client_secret.as_deref(),
+            ClientPresentation {
+                credential: &input.client_credential,
+                certificate: input.client_certificate.as_ref(),
+            },
             ClientGrant::for_token_grant(&grant_type)?,
-        )?;
+        )
+        .await?;
+        let admitted = CertificateRules::from(&scope)
+            .check(CertificateUse::from(&client))
+            .map_err(|violation| CoreError::UnauthorizedClient(violation.to_string()))
+            .and_then(|()| token_binding(&client, input.client_certificate.as_ref()));
 
         // The code grant continues the flow the authorize step already opened.
         // The refresh grant stays untraced for now: it fires on every token
@@ -4790,28 +5727,39 @@ where
             )
         };
 
-        let params = GrantTypeParams {
-            realm: scope,
-            client,
-            base_url: input.base_url,
-            client_id: input.client_id,
-            client_secret: input.client_secret,
-            code: input.code,
-            username: input.username,
-            password: input.password,
-            refresh_token: input.refresh_token,
-            redirect_uri: input.redirect_uri,
-            scope: input.scope,
-            code_verifier: input.code_verifier,
-            resource: input.resource,
-        };
+        let presented_certificate = input
+            .client_certificate
+            .as_ref()
+            .map(Confirmation::of_certificate);
 
-        let result = self
-            .authenticate_with_grant_type(grant_type, params)
-            .instrument(info_span!(
-                "auth.exchange_token.authenticate_with_grant_type"
-            ))
-            .await;
+        let result = match admitted {
+            Ok(confirmation) => {
+                let params = GrantTypeParams {
+                    realm: scope,
+                    client,
+                    base_url: input.base_url,
+                    client_id: input.client_id,
+                    client_proof,
+                    code: input.code,
+                    username: input.username,
+                    password: input.password,
+                    refresh_token: input.refresh_token,
+                    redirect_uri: input.redirect_uri,
+                    scope: input.scope,
+                    code_verifier: input.code_verifier,
+                    resource: input.resource,
+                    confirmation,
+                    presented_certificate,
+                };
+
+                self.authenticate_with_grant_type(grant_type, params)
+                    .instrument(info_span!(
+                        "auth.exchange_token.authenticate_with_grant_type"
+                    ))
+                    .await
+            }
+            Err(refused) => Err(refused),
+        };
 
         let duration = (Utc::now() - exchange_start).num_milliseconds();
         match &result {
@@ -4874,34 +5822,39 @@ where
             return Err(CoreError::InvalidToken);
         }
 
+        let realm_name =
+            realm_name_from_issuer(&input.claims.iss).ok_or(CoreError::InvalidToken)?;
+        let scope = RealmScope::resolve(self.realm_repository.as_ref(), realm_name)
+            .await
+            .map_err(|_| CoreError::InvalidToken)?;
+
+        let verified = self.verify_token(input.token, scope.id()).await?;
+
+        if let Some(confirmation) = &verified.cnf
+            && !confirmation.is_satisfied_by(input.client_certificate.as_ref())
+        {
+            return Err(CoreError::InvalidToken);
+        }
+
         let user = self
             .user_repository
-            .get_by_id(input.claims.sub)
+            .get_by_id(verified.sub)
             .await?
-            .across_realms();
-
-        let verified = self.verify_token(input.token, user.realm_id).await?;
+            .in_realm(&scope)
+            .map_err(|_| CoreError::InvalidToken)?
+            .into_inner();
 
         if input.usage == TokenUsage::ManagementApi {
-            let realm = self
-                .realm_repository
-                .get_by_id(user.realm_id)
-                .await?
-                .ok_or(CoreError::InvalidRealm)?;
             let authorized_party = if verified.azp.is_empty() {
                 None
             } else {
                 self.client_repository
-                    .get_by_client_id(verified.azp.clone(), user.realm_id)
+                    .get_by_client_id(verified.azp.clone(), scope.id())
                     .await
                     .ok()
                     .map(|client| client.across_realms())
             };
-            ensure_issued_for_management(
-                &verified,
-                realm.name.as_str(),
-                authorized_party.as_ref(),
-            )?;
+            ensure_issued_for_management(&verified, scope.name(), authorized_party.as_ref())?;
         }
 
         let identity: Identity = match verified.is_service_account() {
@@ -5088,6 +6041,15 @@ where
         &self,
         input: super::entities::AuthenticateInput,
     ) -> Result<super::entities::AuthenticateOutput, CoreError> {
+        self.authenticate_from(input, SessionOrigin::default())
+            .await
+    }
+
+    async fn authenticate_from(
+        &self,
+        input: super::entities::AuthenticateInput,
+        origin: SessionOrigin,
+    ) -> Result<super::entities::AuthenticateOutput, CoreError> {
         let auth_session = self
             .auth_session_repository
             .get_by_session_code(input.session_code)
@@ -5139,7 +6101,7 @@ where
                     remember_me,
                 };
 
-                self.handle_user_credentials_authentication(params, auth_session)
+                self.handle_user_credentials_authentication(params, auth_session, &origin)
                     .await
                     .map_err(|_| CoreError::InvalidCredentials)
             }
@@ -5163,17 +6125,26 @@ where
         let lastname = input.last_name;
 
         let email = normalize_login_email(&input.email);
-        let username = input.username.trim().to_string();
 
-        if email.is_empty() || username.is_empty() {
+        if email.is_empty() {
             return Err(CoreError::InvalidRequest);
         }
+
+        let username = resolve_registration_username(input.username.as_deref(), &email);
 
         let email_verification_enabled = realm
             .settings
             .as_ref()
             .map(|s| s.email_verification_enabled)
             .unwrap_or(false);
+
+        let resumable = self
+            .resumable_registration_flow(&scope, input.session_code)
+            .await?;
+
+        if let Some((_, client)) = &resumable {
+            Self::refuse_registration_in_maintenance(client)?;
+        }
 
         self.refuse_login_identifier_collision(&realm, &username, &email)
             .await?;
@@ -5301,20 +6272,33 @@ where
             .map_err(|err| warn!("Failed to notify UserCreated webhook: {}", err))
             .ok();
 
+        let pending_step = self
+            .resolve_pending_auth_step(
+                &user,
+                &scope,
+                resumable.as_ref().map(|(auth_session, _)| auth_session),
+            )
+            .await?
+            .0;
+
         // If the registration happened inside an active OIDC authorization flow
         // (a FERRISKEY_SESSION cookie was present), resume that flow by
         // finalizing the auth session and returning the redirect URL back to
         // the original client, mirroring the behavior of the login handler.
         if let Some(session_code) = input.session_code
-            && let Ok(unscoped_session) = self
-                .auth_session_repository
-                .get_by_session_code(session_code)
-                .await
-            && let Ok(scoped_session) = unscoped_session.in_realm(&scope)
-            && auth_session_can_resume(scoped_session.get(), realm.id, Utc::now())
+            && let Some((mut auth_session, client)) = resumable
+            && pending_step.is_none()
         {
-            let auth_session = scoped_session.into_inner();
-            let client = self.client_of_session(&scope, &auth_session).await?;
+            // The password the user just chose is the factor of this login.
+            let password = VerifiedFactor::now(user.id, AuthenticationFactor::Password);
+            self.auth_session_repository
+                .record_verified_factor(auth_session.id, password)
+                .await
+                .map_err(|e| {
+                    warn!(user_id = %user.id, error = ?e, "Failed to record the registration password on the login");
+                    CoreError::InternalServerError
+                })?;
+            auth_session.verified_factors.push(password);
 
             let output = match self
                 .consent_gate(
@@ -5333,7 +6317,7 @@ where
                         user.id,
                         session_code,
                         auth_session,
-                        SsoSessionBinding::Open,
+                        SsoSessionBinding::Open.into(),
                         &scope,
                         &client,
                     )
@@ -5341,10 +6325,17 @@ where
                 }
             };
             let redirect_url = output.redirect_url.ok_or(CoreError::InternalServerError)?;
-            return Ok(RegisterUserOutput::Redirect { url: redirect_url });
+            let sso_cookie = output.sso_cookie.map(|secret| RegistrationSsoCookie {
+                secret,
+                max_age_secs: output.sso_session_max_age_secs,
+            });
+            return Ok(RegisterUserOutput::Redirect {
+                url: redirect_url,
+                sso_cookie,
+            });
         }
 
-        if let Some(step) = self.resolve_pending_auth_step(&user, &scope).await?.0 {
+        if let Some(step) = pending_step {
             return Ok(RegisterUserOutput::PendingAction {
                 message: pending_step_message(&step),
                 user_id: user.id,
@@ -5358,6 +6349,7 @@ where
                 base_url: issuer_base_url,
                 client_id: None,
                 scope: None,
+                confirmation: None,
             })
             .await?;
 
@@ -5371,13 +6363,13 @@ where
     ) -> Result<UserInfoResponse, CoreError> {
         let scope = RealmScope::resolve(self.realm_repository.as_ref(), &input.realm_name).await?;
 
-        let user = self
-            .user_repository
-            .get_by_id(identity.id())
-            .await?
-            .in_realm(&scope)
-            .map_err(|_| CoreError::InvalidToken)?
-            .into_inner();
+        let user = match identity {
+            Identity::User(user) => Unscoped::new(user),
+            Identity::Client(client) => self.user_repository.get_by_id(client.id).await?,
+        }
+        .in_realm(&scope)
+        .map_err(|_| CoreError::InvalidToken)?
+        .into_inner();
 
         let scopes = input
             .claims
@@ -5435,13 +6427,23 @@ where
             .into_inner();
 
         authenticate_client(
+            self.client_assertion_verifier.as_ref(),
             &client,
-            Some(input.client_secret.as_str()),
+            ClientPresentation {
+                credential: &input.client_credential,
+                certificate: input.client_certificate.as_ref(),
+            },
             ClientGrant::Introspection,
-        )?;
+        )
+        .await?;
 
         let token = input.token;
-        let token_hash = format!("{:x}", Sha256::digest(token.as_bytes()));
+
+        if let Ok(PresentedRefreshToken::Opaque(opaque)) = PresentedRefreshToken::parse(&token) {
+            return self.introspect_opaque_refresh_token(&opaque, &scope).await;
+        }
+
+        let token_hash = hex::encode(Sha256::digest(token.as_bytes()));
 
         // Opaque token support: prefer DB lookup by hash. This also enables immediate revocation.
         let stored = self
@@ -5471,6 +6473,12 @@ where
             let claims: JwtClaim = serde_json::from_value(stored.claims)
                 .map_err(|_| CoreError::InternalServerError)?;
 
+            match self.ensure_session_binding(claims.sid, scope.id()).await {
+                Ok(_) => {}
+                Err(CoreError::SessionRevoked) => return Ok(inactive),
+                Err(error) => return Err(error),
+            }
+
             return Ok(Self::claims_to_introspection_response(
                 claims,
                 scope.name().to_owned(),
@@ -5497,7 +6505,7 @@ where
             || claims.typ == ClaimsTyp::Refresh
         {
             claims = match self.verify_refresh_token(token, scope.id()).await {
-                Ok((c, stored)) if stored.status.is_active() => c,
+                Ok((c, stored, _)) if stored.status.is_active() => c,
                 _ => return Ok(inactive),
             };
         }
@@ -5521,10 +6529,27 @@ where
             .into_inner();
 
         authenticate_client(
+            self.client_assertion_verifier.as_ref(),
             &client,
-            input.client_secret.as_deref(),
+            ClientPresentation {
+                credential: &input.client_credential,
+                certificate: input.client_certificate.as_ref(),
+            },
             ClientGrant::Revocation,
-        )?;
+        )
+        .await?;
+
+        match PresentedRefreshToken::parse(&input.token) {
+            Ok(PresentedRefreshToken::Opaque(opaque)) => {
+                self.refresh_token_repository
+                    .revoke_by_hash(opaque.hash(), &input.client_id, scope.id().into())
+                    .await
+                    .map_err(|_| CoreError::InternalServerError)?;
+                return Ok(());
+            }
+            Err(_) => return Ok(()),
+            Ok(PresentedRefreshToken::Legacy(_)) => {}
+        }
 
         let claims = match self.verify_token(input.token.clone(), scope.id()).await {
             Ok(claims) => claims,
@@ -5550,7 +6575,7 @@ where
                     .map_err(|_| CoreError::InternalServerError)?;
             }
             ClaimsTyp::Bearer => {
-                let token_hash = format!("{:x}", Sha256::digest(input.token.as_bytes()));
+                let token_hash = hex::encode(Sha256::digest(input.token.as_bytes()));
                 let expires_at = claims
                     .exp
                     .and_then(|exp| Utc.timestamp_opt(exp, 0).single());
@@ -5641,9 +6666,12 @@ where
             None => None,
         };
 
+        let mut ended_session_id = None;
+
         if let Some((session, user_id)) = hinted_session {
             self.revoke_session_cascade(&session, scope.id(), user_id)
                 .await?;
+            ended_session_id = Some(session.get().id);
         } else if let Some(cookie) = input.sso_cookie.as_deref() {
             let session = self
                 .user_session_repository
@@ -5659,6 +6687,7 @@ where
                 let user_id = session.get().user_id;
                 self.revoke_session_cascade(&session, scope.id(), user_id)
                     .await?;
+                ended_session_id = Some(session.get().id);
             }
         }
 
@@ -5698,10 +6727,14 @@ where
                     &post_logout_redirect_uri,
                     input.state.as_deref(),
                 )),
+                ended_session_id,
             });
         }
 
-        Ok(EndSessionOutput { redirect_uri: None })
+        Ok(EndSessionOutput {
+            redirect_uri: None,
+            ended_session_id,
+        })
     }
 
     async fn remember_reauthentication(
@@ -5789,8 +6822,9 @@ where
             return Err(CoreError::Forbidden("account is disabled".to_string()));
         }
 
-        let (pending_step, user_roles) =
-            self.resolve_pending_auth_step(&user, &realm_scope).await?;
+        let (pending_step, user_roles) = self
+            .resolve_pending_auth_step(&user, &realm_scope, None)
+            .await?;
 
         if let Err(error) = refuse_token_issuance_when_step_pending(pending_step.as_ref()) {
             warn!(
@@ -5818,11 +6852,23 @@ where
         }
 
         let (user_session, _) = self
-            .create_user_session(user.id, realm_scope.id(), lifetimes.refresh_token, false)
+            .create_user_session(
+                user.id,
+                realm_scope.id(),
+                lifetimes.refresh_token,
+                false,
+                &[],
+            )
             .await?;
 
         if let Some(client) = client {
             let client_uuid = client.id;
+            let confirmation = match input.confirmation {
+                None if client.tls_client_certificate_bound_access_tokens => {
+                    return Err(CoreError::InvalidRequest);
+                }
+                confirmation => confirmation,
+            };
             let (scope, client_scopes) = self
                 .resolve_client_scopes(client_uuid, input.scope.as_deref())
                 .await?;
@@ -5847,10 +6893,11 @@ where
                         refresh_token_lifetime: lifetimes.refresh_token,
                         id_token_lifetime: lifetimes.id_token,
                         nonce: None,
-                        refresh_jti_override: None,
                         session_id: Some(user_session.id),
                         auth_time: Some(user_session.authenticated_at.timestamp()),
+                        authentication: None,
                         resource: None,
+                        confirmation,
                     },
                 )
                 .await?;
@@ -5890,48 +6937,37 @@ where
             .generate_token(claims.clone(), realm_scope.id())
             .await?;
 
-        let mut refresh_claims = JwtClaim::new_refresh_token(
-            claims.sub,
-            claims.iss.clone(),
-            claims.aud.clone(),
-            claims.azp.clone(),
-            scope,
-            lifetimes.refresh_token,
-        );
-        refresh_claims.sid = Some(user_session.id);
+        let plan = RefreshPlan::new(self.refresh_token_format, lifetimes.refresh_token)?;
+        let refresh_token = match plan.opaque_token() {
+            Some(token) => token,
+            None => {
+                let refresh_claims = plan.claims(&claims, Some(user_session.id));
+                self.generate_token(refresh_claims, realm_scope.id())
+                    .await?
+            }
+        };
 
-        let refresh_token = self
-            .generate_token(refresh_claims.clone(), realm_scope.id())
-            .await?;
-
-        let access_token_hash = format!("{:x}", Sha256::digest(jwt.token.as_bytes()));
-        let access_token_claims =
-            serde_json::to_value(&claims).map_err(|_| CoreError::InternalServerError)?;
-        let access_token_expires_at = claims
-            .exp
-            .and_then(|exp| Utc.timestamp_opt(exp, 0).single());
         let refresh_token_expires_at = Utc
             .timestamp_opt(refresh_token.expires_at, 0)
             .single()
             .ok_or(CoreError::InternalServerError)?;
 
-        tokio::try_join!(
-            self.access_token_repository.create(
-                access_token_hash,
-                Some(claims.jti),
-                claims.sub,
-                realm_scope.id(),
-                access_token_expires_at,
-                access_token_claims,
-            ),
-            self.refresh_token_repository.create(
-                refresh_claims.jti,
-                user.id,
-                Some(refresh_token_expires_at),
-                Some(user_session.id),
-                None,
-            )
-        )
+        tokio::try_join!(self.record_participant(&claims, realm_scope.id()), async {
+            self.refresh_token_repository
+                .create(
+                    plan.jti,
+                    user.id,
+                    Some(refresh_token_expires_at),
+                    Some(user_session.id),
+                    None,
+                    plan.hash(),
+                    Some(String::new()),
+                    claims.scope.clone(),
+                    None,
+                )
+                .await
+                .map_err(|_| CoreError::InternalServerError)
+        })
         .map_err(|e| {
             warn!(
                 user_id = %user.id,
@@ -5953,6 +6989,9 @@ where
     }
 }
 
+static SIGNING_PERMITS: LazyLock<Semaphore> =
+    LazyLock::new(|| Semaphore::new(thread::available_parallelism().map_or(1, usize::from)));
+
 async fn encode_token_with_key<T: Serialize>(
     claims: &T,
     expires_at: i64,
@@ -5962,18 +7001,26 @@ async fn encode_token_with_key<T: Serialize>(
     header.kid = Some(key_pair.id.to_string());
     let signing_input = signing_input(&header, claims).map_err(token_generation_error)?;
 
-    let key = key_pair.encoding_key.clone();
-    let algorithm = header.alg;
+    let permit = SIGNING_PERMITS
+        .acquire()
+        .await
+        .map_err(token_generation_error)?;
+    let signer = key_pair.signer();
     let (signing_input, signature) = tokio::task::spawn_blocking(move || {
-        jsonwebtoken::crypto::sign(signing_input.as_bytes(), &key, algorithm)
+        let _permit = permit;
+        signer
+            .sign_rs256(signing_input.as_bytes())
             .map(|signature| (signing_input, signature))
     })
     .await
-    .map_err(|e| token_generation_error(e.to_string()))?
+    .map_err(token_generation_error)?
     .map_err(token_generation_error)?;
 
     Ok(Jwt {
-        token: format!("{signing_input}.{signature}"),
+        token: format!(
+            "{signing_input}.{}",
+            BASE64_URL_SAFE_NO_PAD.encode(signature)
+        ),
         expires_at,
     })
 }
@@ -5989,6 +7036,11 @@ fn signing_input<T: Serialize>(header: &Header, claims: &T) -> Result<String, St
     ))
 }
 
+fn realm_name_from_issuer(issuer: &str) -> Option<&str> {
+    let (_, name) = issuer.rsplit_once("/realms/")?;
+    (!name.is_empty() && !name.contains('/')).then_some(name)
+}
+
 fn token_generation_error(error: impl ToString) -> CoreError {
     let message = error.to_string();
     tracing::error!("JWT generation error: {}", message);
@@ -5998,6 +7050,36 @@ fn token_generation_error(error: impl ToString) -> CoreError {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_zero_max_age_always_demands_a_new_authentication() {
+        let now = chrono::Utc::now();
+
+        assert!(super::max_age_exceeded(now, now, Some(0)));
+        assert!(super::max_age_exceeded(
+            now + chrono::Duration::seconds(5),
+            now,
+            Some(0)
+        ));
+    }
+
+    #[test]
+    fn a_positive_max_age_compares_whole_seconds() {
+        let now = chrono::Utc::now();
+        let authenticated_at = now - chrono::Duration::seconds(100);
+
+        assert!(!super::max_age_exceeded(authenticated_at, now, None));
+        assert!(!super::max_age_exceeded(authenticated_at, now, Some(100)));
+        assert!(super::max_age_exceeded(authenticated_at, now, Some(99)));
+    }
+
+    #[test]
+    fn sso_token_hash_is_lowercase_sha256_hex() {
+        assert_eq!(
+            super::sso_token_hash("abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
     #[tokio::test]
     async fn an_offloaded_signature_equals_the_library_encoding_and_verifies() {
         use ferriskey_security::jwt::entities::JwtKeyPair;
@@ -6031,6 +7113,77 @@ mod tests {
         validation.validate_aud = false;
         jsonwebtoken::decode::<serde_json::Value>(&jwt.token, &decoding, &validation)
             .expect("the signature verifies");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_signatures_all_verify_and_return_every_permit() {
+        use ferriskey_security::jwt::entities::JwtKeyPair;
+        use jsonwebtoken::{Algorithm, DecodingKey, Validation};
+
+        let (private, public) = JwtKeyPair::generate().expect("generate a key");
+        let certificate =
+            JwtKeyPair::self_signed_certificate(&private, "test").expect("certificate");
+        let key = JwtKeyPair::from_pem(
+            &private,
+            &public,
+            &certificate,
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+        )
+        .expect("key pair");
+        let capacity = std::thread::available_parallelism().map_or(1, usize::from);
+        let signing = (0..capacity * 4).map(|n| {
+            let key = key.clone();
+            tokio::spawn(async move {
+                let claims = serde_json::json!({ "sub": n, "exp": 4_102_444_800_i64 });
+                super::encode_token_with_key(&claims, 4_102_444_800, &key).await
+            })
+        });
+
+        let decoding = DecodingKey::from_rsa_pem(public.as_bytes()).expect("public key");
+        let mut validation = Validation::new(Algorithm::RS256);
+        validation.validate_aud = false;
+        for task in signing.collect::<Vec<_>>() {
+            let jwt = task.await.expect("join").expect("sign");
+            jsonwebtoken::decode::<serde_json::Value>(&jwt.token, &decoding, &validation)
+                .expect("the signature verifies");
+        }
+
+        let every_permit = u32::try_from(capacity).expect("the capacity fits in a u32");
+        let _every_permit = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            super::SIGNING_PERMITS.acquire_many(every_permit),
+        )
+        .await
+        .expect("every permit comes back")
+        .expect("the semaphore stays open");
+    }
+
+    #[test]
+    fn the_realm_is_the_last_segment_of_the_issuer() {
+        use super::realm_name_from_issuer;
+
+        assert_eq!(
+            realm_name_from_issuer("https://auth.example/realms/master"),
+            Some("master")
+        );
+        assert_eq!(
+            realm_name_from_issuer("http://localhost:3333/root/realms/acme"),
+            Some("acme")
+        );
+    }
+
+    #[test]
+    fn an_issuer_without_a_realm_names_none() {
+        use super::realm_name_from_issuer;
+
+        assert_eq!(realm_name_from_issuer(""), None);
+        assert_eq!(realm_name_from_issuer("https://auth.example"), None);
+        assert_eq!(realm_name_from_issuer("https://auth.example/realms/"), None);
+        assert_eq!(
+            realm_name_from_issuer("https://auth.example/realms/master/extra"),
+            None
+        );
     }
 
     use super::{
@@ -6087,6 +7240,10 @@ mod tests {
             prompt_consent: false,
             issuer: None,
             resource: None,
+            max_age: None,
+            acr_values: None,
+            acr_essential: false,
+            verified_factors: Vec::new(),
         }
     }
 
@@ -6455,7 +7612,10 @@ mod tests {
 
     // ---- PKCE (RFC 7636) unit tests --------------------------------------
 
-    use super::{pkce_request_allowed, pkce_validate_verifier, pkce_verify};
+    use super::{
+        pkce_request_allowed, pkce_validate_verifier, pkce_verify, unpushed_request_allowed,
+    };
+    use crate::domain::authentication::client_authentication::ClientProof;
     use crate::domain::authentication::value_objects::CodeChallengeMethod;
 
     /// RFC 7636 Appendix B: known S256 test vector.
@@ -6575,6 +7735,28 @@ mod tests {
         assert!(pkce_request_allowed(&strict, Some("c"), Some(&CodeChallengeMethod::S256)).is_ok());
     }
 
+    #[test]
+    fn an_unpushed_request_is_refused_when_the_client_or_the_realm_requires_par() {
+        let realm_id = RealmId::from(Uuid::new_v4());
+        let mut realm = RealmSetting::new(realm_id, None);
+        let mut client = confidential_client(Uuid::new_v4(), realm_id);
+
+        assert!(unpushed_request_allowed(&client, &realm).is_ok());
+
+        client.require_pushed_authorization_requests = true;
+        assert!(matches!(
+            unpushed_request_allowed(&client, &realm),
+            Err(CoreError::PushedAuthorizationRequired)
+        ));
+
+        client.require_pushed_authorization_requests = false;
+        realm.require_pushed_authorization_requests = true;
+        assert!(matches!(
+            unpushed_request_allowed(&client, &realm),
+            Err(CoreError::PushedAuthorizationRequired)
+        ));
+    }
+
     // ---- validate_authorization_code_request -----------------------------
 
     const REDIRECT_URI: &str = "https://client.example/callback";
@@ -6585,6 +7767,7 @@ mod tests {
             enabled: true,
             client_id: "app".to_string(),
             secret: Some(maskass::Masked::new("s3cr3t".to_string())),
+            previous_secret: None,
             realm_id,
             protocol: AuthProtocol::OpenIdConnect,
             public_client: false,
@@ -6593,6 +7776,7 @@ mod tests {
             oauth_device_code_grant_enabled: false,
             token_exchange_enabled: false,
             require_pkce: false,
+            require_pushed_authorization_requests: false,
             client_type: ClientType::Confidential,
             name: "app".to_string(),
             redirect_uris: None,
@@ -6609,6 +7793,11 @@ mod tests {
             backchannel_logout_session_required: true,
             consent_required: false,
             registration_source: crate::domain::client::entities::ClientRegistrationSource::Admin,
+            token_endpoint_auth_method: crate::domain::client::entities::auth_method::TokenEndpointAuthMethod::ClientSecretBasic,
+            jwks: None,
+            jwks_uri: None,
+            certificate_subject: None,
+            tls_client_certificate_bound_access_tokens: false,
         }
     }
 
@@ -6641,7 +7830,7 @@ mod tests {
                 &client,
                 session.realm_id,
                 Some(REDIRECT_URI),
-                Some("s3cr3t"),
+                ClientProof::Secret,
                 Utc::now(),
             )
             .is_ok()
@@ -6649,7 +7838,7 @@ mod tests {
     }
 
     #[test]
-    fn code_request_rejected_without_client_secret() {
+    fn code_request_rejected_without_client_authentication() {
         // The core of the CVE: a confidential client's code was redeemable with
         // no client authentication at all.
         let (session, client) = matching_pair();
@@ -6660,7 +7849,7 @@ mod tests {
                 &client,
                 session.realm_id,
                 Some(REDIRECT_URI),
-                None,
+                ClientProof::None,
                 Utc::now(),
             ),
             Err(CoreError::ClientAuthenticationFailed)
@@ -6668,7 +7857,7 @@ mod tests {
     }
 
     #[test]
-    fn code_request_rejected_with_wrong_client_secret() {
+    fn code_request_rejected_with_a_proof_of_another_method() {
         let (session, client) = matching_pair();
 
         assert!(matches!(
@@ -6677,7 +7866,7 @@ mod tests {
                 &client,
                 session.realm_id,
                 Some(REDIRECT_URI),
-                Some("wrong"),
+                ClientProof::PrivateKeyJwt,
                 Utc::now(),
             ),
             Err(CoreError::ClientAuthenticationFailed)
@@ -6697,7 +7886,7 @@ mod tests {
                 &client,
                 session.realm_id,
                 Some(REDIRECT_URI),
-                None,
+                ClientProof::None,
                 Utc::now(),
             )
             .is_ok()
@@ -6716,7 +7905,7 @@ mod tests {
                 &client,
                 session.realm_id,
                 Some(REDIRECT_URI),
-                Some("s3cr3t"),
+                ClientProof::Secret,
                 Utc::now(),
             ),
             Err(CoreError::InvalidAuthorizationCode)
@@ -6734,7 +7923,7 @@ mod tests {
                 &client,
                 session.realm_id,
                 Some(REDIRECT_URI),
-                Some("s3cr3t"),
+                ClientProof::Secret,
                 Utc::now(),
             ),
             Err(CoreError::InvalidAuthorizationCode)
@@ -6754,7 +7943,7 @@ mod tests {
                 &client,
                 other_realm,
                 Some(REDIRECT_URI),
-                Some("s3cr3t"),
+                ClientProof::Secret,
                 Utc::now(),
             ),
             Err(CoreError::InvalidAuthorizationCode)
@@ -6771,7 +7960,7 @@ mod tests {
                 &client,
                 session.realm_id,
                 Some("https://attacker.example/callback"),
-                Some("s3cr3t"),
+                ClientProof::Secret,
                 Utc::now(),
             ),
             Err(CoreError::InvalidAuthorizationCode)
@@ -6790,7 +7979,7 @@ mod tests {
                 &client,
                 session.realm_id,
                 None,
-                Some("s3cr3t"),
+                ClientProof::Secret,
                 Utc::now(),
             ),
             Err(CoreError::InvalidAuthorizationCode)
@@ -6808,7 +7997,7 @@ mod tests {
                 &client,
                 session.realm_id,
                 Some(REDIRECT_URI),
-                Some("s3cr3t"),
+                ClientProof::Secret,
                 Utc::now(),
             ),
             Err(CoreError::InvalidAuthorizationCode)
@@ -6826,7 +8015,7 @@ mod tests {
                 &client,
                 session.realm_id,
                 Some(REDIRECT_URI),
-                Some("s3cr3t"),
+                ClientProof::Secret,
                 Utc::now(),
             ),
             Err(CoreError::ClientAuthenticationFailed)
@@ -6975,6 +8164,8 @@ mod tests {
             sso_token_hash: None,
             persistent: false,
             authenticated_at: chrono::Utc::now(),
+            device_session_id: None,
+            authentication_factors: Vec::new(),
         }
     }
 
@@ -7115,6 +8306,7 @@ mod tests {
             &[role(false)],
             has_otp_credential,
             has_temporary_password,
+            None,
         )
     }
 
@@ -7152,7 +8344,7 @@ mod tests {
 
     #[test]
     fn a_direct_grant_is_refused_when_a_role_mandates_mfa_enrolment() {
-        let pending = pending_auth_step(&[], None, &[role(true)], false, false);
+        let pending = pending_auth_step(&[], None, &[role(true)], false, false, None);
 
         assert!(matches!(
             refuse_token_issuance_when_step_pending(pending.as_ref()),
@@ -7602,8 +8794,9 @@ mod password_hash_tests {
 #[cfg(test)]
 mod bound_session_tests {
     use super::{
-        find_live_bound_session, open_or_reauthenticate_session, open_user_session,
-        revoke_session_and_its_tokens, revoke_tokens_unless_bound_session_survived,
+        NewSession, SessionOrigin, find_live_bound_session, open_or_reauthenticate_session,
+        open_user_session, revoke_session_and_its_tokens,
+        revoke_tokens_unless_bound_session_survived,
     };
     use crate::domain::common::entities::app_errors::CoreError;
     use crate::domain::seawatch::ports::MockSecurityEventRepository;
@@ -7635,6 +8828,8 @@ mod bound_session_tests {
             sso_token_hash: Some("hash".to_string()),
             persistent: false,
             authenticated_at: chrono::Utc::now(),
+            device_session_id: None,
+            authentication_factors: Vec::new(),
         }
     }
 
@@ -7768,8 +8963,12 @@ mod bound_session_tests {
             Some(session_id),
             user_id,
             &scope(realm_id),
-            3600,
-            true,
+            NewSession {
+                lifetime_seconds: 3600,
+                persistent: true,
+                origin: &SessionOrigin::default(),
+            },
+            &[],
         )
         .await
         .expect("re-authentication succeeds");
@@ -7809,8 +9008,12 @@ mod bound_session_tests {
             Some(session_id),
             Uuid::new_v4(),
             &scope(realm_id),
-            3600,
-            false,
+            NewSession {
+                lifetime_seconds: 3600,
+                persistent: false,
+                origin: &SessionOrigin::default(),
+            },
+            &[],
         )
         .await
         .expect("a new session opens");
@@ -7843,13 +9046,48 @@ mod bound_session_tests {
             Some(session_id),
             user_id,
             &scope(realm_id),
-            3600,
-            false,
+            NewSession {
+                lifetime_seconds: 3600,
+                persistent: false,
+                origin: &SessionOrigin::default(),
+            },
+            &[],
         )
         .await
         .expect("the login still completes into a new session");
 
         assert_ne!(opened.id, session_id);
+    }
+
+    #[tokio::test]
+    async fn an_opened_session_records_the_browser_it_was_opened_from() {
+        let mut sessions = MockUserSessionRepository::new();
+        sessions
+            .expect_create()
+            .withf(|session| {
+                session.user_agent.as_deref() == Some("Mozilla/5.0")
+                    && session.ip_address.as_deref() == Some("203.0.113.9")
+            })
+            .times(1)
+            .returning(|_| Box::pin(async { Ok(()) }));
+
+        let origin = SessionOrigin {
+            user_agent: Some("Mozilla/5.0".to_string()),
+            ip_address: Some("203.0.113.9".to_string()),
+        };
+
+        open_user_session(
+            &sessions,
+            &quiet_events(),
+            Uuid::new_v4(),
+            RealmId::new(Uuid::new_v4()),
+            3600,
+            false,
+            &origin,
+            &[],
+        )
+        .await
+        .expect("the session opens");
     }
 
     #[tokio::test]
@@ -7875,6 +9113,8 @@ mod bound_session_tests {
             RealmId::new(realm_id),
             3600,
             false,
+            &SessionOrigin::default(),
+            &[],
         )
         .await;
 
@@ -8048,5 +9288,220 @@ mod direct_grant_resource_tests {
             effective_direct_grant_resource(Some("https://other.example"), &[]),
             Err(CoreError::InvalidTarget)
         ));
+    }
+}
+
+#[cfg(test)]
+mod registration_username_tests {
+    use super::resolve_registration_username;
+
+    #[test]
+    fn a_registration_without_username_takes_the_normalized_email() {
+        assert_eq!(
+            resolve_registration_username(None, "contact@a.fr"),
+            "contact@a.fr"
+        );
+    }
+
+    #[test]
+    fn two_emails_sharing_a_local_part_get_distinct_usernames() {
+        let first = resolve_registration_username(None, "contact@a.fr");
+        let second = resolve_registration_username(None, "contact@b.fr");
+
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn a_provided_username_is_kept_trimmed() {
+        assert_eq!(
+            resolve_registration_username(Some("  jdoe  "), "contact@a.fr"),
+            "jdoe"
+        );
+    }
+
+    #[test]
+    fn a_blank_username_takes_the_normalized_email_like_an_absent_one() {
+        for blank in ["", "   ", "\t\n"] {
+            assert_eq!(
+                resolve_registration_username(Some(blank), "contact@a.fr"),
+                "contact@a.fr",
+                "blank value {blank:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_resolved_username_is_never_empty_for_a_non_empty_email() {
+        for username in [None, Some(""), Some("  "), Some("jdoe")] {
+            assert!(!resolve_registration_username(username, "contact@a.fr").is_empty());
+        }
+    }
+}
+
+fn trace_refreshed_tokens(
+    realm_id: Uuid,
+    client_id: Uuid,
+    user_id: Uuid,
+    session_id: Option<Uuid>,
+) {
+    info!(
+        realm_id = %realm_id,
+        client_id = %client_id,
+        user_id = %user_id,
+        session_id = session_id.map(tracing::field::display),
+        "Refreshed the tokens of a session"
+    );
+}
+
+#[cfg(test)]
+mod refresh_trace_tests {
+    use std::collections::BTreeMap;
+    use std::fmt::Debug;
+    use std::sync::{Arc, Mutex};
+
+    use tracing::field::{Field, Visit};
+    use tracing::span::{Attributes, Id, Record};
+    use tracing::{Event, Level, Metadata, Subscriber};
+    use uuid::Uuid;
+
+    use super::trace_refreshed_tokens;
+
+    #[derive(Clone, Default)]
+    struct Recorder {
+        fields: Arc<Mutex<BTreeMap<String, String>>>,
+        levels: Arc<Mutex<Vec<Level>>>,
+    }
+
+    impl Visit for Recorder {
+        fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
+            self.fields
+                .lock()
+                .expect("fields")
+                .insert(field.name().to_string(), format!("{value:?}"));
+        }
+    }
+
+    impl Subscriber for Recorder {
+        fn enabled(&self, _: &Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+
+        fn record(&self, _: &Id, _: &Record<'_>) {}
+
+        fn record_follows_from(&self, _: &Id, _: &Id) {}
+
+        fn event(&self, event: &Event<'_>) {
+            self.levels
+                .lock()
+                .expect("levels")
+                .push(*event.metadata().level());
+            event.record(&mut self.clone());
+        }
+
+        fn enter(&self, _: &Id) {}
+
+        fn exit(&self, _: &Id) {}
+    }
+
+    fn traced(session_id: Option<Uuid>) -> (Recorder, [Uuid; 3]) {
+        let recorder = Recorder::default();
+        let ids = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
+
+        tracing::subscriber::with_default(recorder.clone(), || {
+            trace_refreshed_tokens(ids[0], ids[1], ids[2], session_id);
+        });
+
+        (recorder, ids)
+    }
+
+    #[test]
+    fn a_refresh_is_traced_at_info_with_the_ids_that_tie_it_to_a_session() {
+        let session_id = Uuid::new_v4();
+        let (recorder, [realm_id, client_id, user_id]) = traced(Some(session_id));
+        let fields = recorder.fields.lock().expect("fields");
+
+        assert_eq!(*recorder.levels.lock().expect("levels"), vec![Level::INFO]);
+        assert_eq!(fields["realm_id"], realm_id.to_string());
+        assert_eq!(fields["client_id"], client_id.to_string());
+        assert_eq!(fields["user_id"], user_id.to_string());
+        assert_eq!(fields["session_id"], session_id.to_string());
+    }
+
+    #[test]
+    fn a_refresh_trace_carries_the_ids_and_nothing_else() {
+        let (recorder, _) = traced(Some(Uuid::new_v4()));
+        let fields = recorder.fields.lock().expect("fields");
+
+        assert_eq!(
+            fields.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["client_id", "message", "realm_id", "session_id", "user_id"]
+        );
+    }
+
+    #[test]
+    fn a_refresh_without_a_session_leaves_the_session_out_of_the_trace() {
+        let (recorder, _) = traced(None);
+
+        assert!(
+            !recorder
+                .fields
+                .lock()
+                .expect("fields")
+                .contains_key("session_id")
+        );
+    }
+}
+
+#[cfg(test)]
+mod refresh_plan_tests {
+    use super::*;
+
+    #[test]
+    fn an_opaque_plan_carries_the_hash_of_the_token_it_hands_out() {
+        let plan = RefreshPlan::new(RefreshTokenFormat::Opaque, 3600).expect("a plan");
+
+        let token = plan.opaque_token().expect("an opaque token");
+
+        let parsed = OpaqueRefreshToken::try_from(token.token.as_str()).expect("well formed");
+        assert_eq!(plan.hash(), Some(parsed.hash()));
+        assert_eq!(token.expires_at, plan.expires_at.timestamp());
+    }
+
+    #[test]
+    fn a_jwt_plan_hands_out_no_opaque_token_and_stores_no_hash() {
+        let plan = RefreshPlan::new(RefreshTokenFormat::Jwt, 3600).expect("a plan");
+
+        assert!(plan.opaque_token().is_none());
+        assert!(plan.hash().is_none());
+    }
+
+    #[test]
+    fn the_claims_of_a_jwt_plan_carry_the_planned_jti_and_session() {
+        let plan = RefreshPlan::new(RefreshTokenFormat::Jwt, 3600).expect("a plan");
+        let session_id = Uuid::new_v4();
+        let access = JwtClaim::new(
+            Uuid::new_v4(),
+            "alice".to_string(),
+            "http://localhost/realms/r".to_string(),
+            vec!["r-realm".to_string()],
+            ClaimsTyp::Bearer,
+            "web".to_string(),
+            None,
+            Some("openid".to_string()),
+            300,
+        );
+
+        let claims = plan.claims(&access, Some(session_id));
+
+        assert_eq!(claims.jti, plan.jti);
+        assert_eq!(claims.sid, Some(session_id));
+        assert_eq!(claims.sub, access.sub);
+        assert_eq!(claims.azp, "web");
+        assert_eq!(claims.scope.as_deref(), Some("openid"));
+        assert_eq!(claims.typ, ClaimsTyp::Refresh);
     }
 }

@@ -101,8 +101,11 @@ mod tests {
         let service = create_service(FerriskeyConfig {
             webhook_allow_private_endpoints: false,
             client_metadata_allow_private_endpoints: false,
+            revocation_allow_private_endpoints: false,
             config_cache_ttl_seconds: 0,
             password_hashing: PasswordHashingCost::default(),
+            refresh_token_format: Default::default(),
+            refresh_token_commit: Default::default(),
             webapp_url: "http://localhost:5555".to_string(),
             database: DatabaseConfig {
                 host: db_host,
@@ -113,6 +116,7 @@ mod tests {
                 schema: schema.clone(),
                 max_connections: 100,
                 min_connections: 5,
+                statement_timeout: None,
             },
         })
         .await
@@ -228,12 +232,87 @@ mod tests {
         let login_body: Value = login_settings.json();
         assert_eq!(login_body["theme"]["colors"]["primaryButton"], "#222222");
 
+        // Page requirements need no token.
+        // The login page reads them before sign-in.
+        let requirements = server
+            .get(&format!("/realms/{}/portal/page-requirements", realm_name))
+            .await;
+        assert_eq!(
+            requirements.status_code(),
+            200,
+            "page requirements must not require a token"
+        );
+        let requirements_body: Value = requirements.json();
+        let login_requirements = requirements_body["data"]
+            .as_array()
+            .expect("requirements array")
+            .iter()
+            .find(|entry| entry["page_type"] == "login")
+            .expect("login page requirements");
+        assert!(
+            login_requirements["required_blocks"]
+                .as_array()
+                .expect("required blocks")
+                .contains(&json!("password_input"))
+        );
+
+        let active_url = format!("/realms/{}/portal/active?page_type=login", realm_name);
+        let deactivate_url = format!("/realms/{}/portal/themes/deactivate", realm_name);
+
+        let active_before: Value = server.get(&active_url).await.json();
+        assert!(
+            active_before["theme_id"].is_string(),
+            "the PUT above must leave an active theme: {active_before}"
+        );
+
+        let anonymous_deactivate = server.post(&deactivate_url).await;
+        assert_eq!(anonymous_deactivate.status_code(), 401);
+        let still_active: Value = server.get(&active_url).await.json();
+        assert_eq!(still_active["theme_id"], active_before["theme_id"]);
+
+        let deactivate = server
+            .post(&deactivate_url)
+            .add_header("Authorization", auth_header(&token))
+            .await;
+        assert_eq!(deactivate.status_code(), 204, "{}", deactivate.text());
+        assert!(deactivate.text().is_empty());
+
+        let active_after = server.get(&active_url).await;
+        assert_eq!(active_after.status_code(), 200);
+        let active_after: Value = active_after.json();
+        assert!(active_after["theme_id"].is_null(), "{active_after}");
+        assert!(active_after["layout_id"].is_null(), "{active_after}");
+        assert_eq!(active_after["page_tree"], json!([]));
+        assert_eq!(
+            active_after["design_tokens"], initial_body["data"],
+            "the default tokens must replace those of the deactivated theme"
+        );
+
+        let kept: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM portal_themes")
+            .fetch_one(&pool)
+            .await
+            .expect("count theme rows");
+        assert_eq!(kept.0, 1, "deactivating must not delete the theme");
+
+        let deactivate_again = server
+            .post(&deactivate_url)
+            .add_header("Authorization", auth_header(&token))
+            .await;
+        assert_eq!(
+            deactivate_again.status_code(),
+            204,
+            "{}",
+            deactivate_again.text()
+        );
+
         // --- OpenAPI exposes the admin endpoint.
         let openapi_response = server.get("/api-docs/openapi.json").await;
         assert_eq!(openapi_response.status_code(), 200);
         let openapi_body: Value = openapi_response.json();
         let paths = &openapi_body["paths"];
         assert!(paths["/realms/{realm_name}/portal/theme"].is_object());
+        assert!(paths["/realms/{realm_name}/portal/page-requirements"]["get"].is_object());
+        assert!(paths["/realms/{realm_name}/portal/themes/deactivate"]["post"].is_object());
 
         // --- Cleanup.
         let drop_schema = format!("DROP SCHEMA IF EXISTS \"{}\" CASCADE", schema);

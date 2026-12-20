@@ -1,12 +1,16 @@
+use super::auth::PROMPT_VALUES;
 use super::authorization_server_metadata::{
-    realm_issuer, supported_grant_types, supported_token_endpoint_auth_methods,
+    MtlsEndpointAliases, mtls_issuer, realm_issuer, supported_grant_types,
+    supported_token_endpoint_auth_methods,
 };
+use super::pushed_authorization::PUSHED_AUTHORIZATION_REQUEST_PATH;
 use axum::extract::{Path, State};
 use ferriskey_api_core::{
     api_entities::{api_error::ApiError, response::Response},
     app_state::AppState,
     url::FullUrl,
 };
+use ferriskey_core::domain::authentication::client_assertion::entities::assertion_signing_algorithms;
 use ferriskey_core::domain::realm::ports::RealmService;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -27,7 +31,9 @@ pub struct GetOpenIdConfigurationResponse {
     pub subject_types_supported: Vec<String>,
     pub id_token_signing_alg_values_supported: Vec<String>,
     pub token_endpoint_auth_methods_supported: Vec<String>,
+    pub token_endpoint_auth_signing_alg_values_supported: Vec<String>,
     pub code_challenge_methods_supported: Vec<String>,
+    pub prompt_values_supported: Vec<String>,
     /// OIDC Back-Channel Logout 1.0: clients may register a
     /// `backchannel_logout_uri` to be told when a session ends.
     pub backchannel_logout_supported: bool,
@@ -35,10 +41,22 @@ pub struct GetOpenIdConfigurationResponse {
     pub backchannel_logout_session_supported: bool,
     pub scopes_supported: Vec<String>,
     pub authorization_response_iss_parameter_supported: bool,
+    /// The `acr` values a client may request: "1" (one factor), "2"
+    /// (multi-factor), and the realm's own names for them.
+    pub acr_values_supported: Vec<String>,
+    /// `claims` is read for `id_token.acr` only.
+    pub claims_parameter_supported: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registration_endpoint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_id_metadata_document_supported: Option<bool>,
+    /// RFC 9126 §5.
+    pub pushed_authorization_request_endpoint: String,
+    pub require_pushed_authorization_requests: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtls_endpoint_aliases: Option<MtlsEndpointAliases>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_client_certificate_bound_access_tokens: Option<bool>,
 }
 
 #[utoipa::path(
@@ -88,16 +106,37 @@ pub async fn get_openid_configuration(
         ],
         subject_types_supported: vec!["public".to_string()],
         id_token_signing_alg_values_supported: vec!["RS256".to_string()],
-        token_endpoint_auth_methods_supported: supported_token_endpoint_auth_methods(),
+        token_endpoint_auth_methods_supported: supported_token_endpoint_auth_methods(
+            &state.args.server,
+        ),
+        token_endpoint_auth_signing_alg_values_supported: assertion_signing_algorithms(),
         code_challenge_methods_supported: vec!["S256".to_string()],
+        prompt_values_supported: PROMPT_VALUES.map(String::from).to_vec(),
         backchannel_logout_supported: true,
         backchannel_logout_session_supported: true,
         scopes_supported: settings.scopes_supported,
         authorization_response_iss_parameter_supported: true,
+        acr_values_supported: settings.acr_values_supported,
+        claims_parameter_supported: true,
         registration_endpoint: settings
             .dcr_enabled
             .then(|| format!("{issuer}/clients/register")),
         client_id_metadata_document_supported: settings.cimd_enabled.then_some(true),
+        pushed_authorization_request_endpoint: format!(
+            "{issuer}{PUSHED_AUTHORIZATION_REQUEST_PATH}"
+        ),
+        require_pushed_authorization_requests: settings.require_pushed_authorization_requests,
+        mtls_endpoint_aliases: mtls_issuer(&state.args.server, &realm_name).map(|mtls_issuer| {
+            MtlsEndpointAliases {
+                userinfo_endpoint: Some(format!("{mtls_issuer}/protocol/openid-connect/userinfo")),
+                ..MtlsEndpointAliases::under(&mtls_issuer)
+            }
+        }),
+        tls_client_certificate_bound_access_tokens: state
+            .args
+            .server
+            .client_certificates_enabled()
+            .then_some(true),
         issuer,
     }))
 }

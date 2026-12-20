@@ -122,8 +122,11 @@ mod tests {
         let service = create_service(FerriskeyConfig {
             webhook_allow_private_endpoints: false,
             client_metadata_allow_private_endpoints: false,
+            revocation_allow_private_endpoints: false,
             config_cache_ttl_seconds: 0,
             password_hashing: PasswordHashingCost::default(),
+            refresh_token_format: Default::default(),
+            refresh_token_commit: Default::default(),
             webapp_url: WEBAPP_URL.to_string(),
             database: DatabaseConfig {
                 host: db_host,
@@ -134,6 +137,7 @@ mod tests {
                 schema: schema.clone(),
                 max_connections: 100,
                 min_connections: 5,
+                statement_timeout: None,
             },
         })
         .await
@@ -376,7 +380,10 @@ mod tests {
             .exchange_subject_token(
                 REALM.to_string(),
                 client.client_id.clone(),
-                Some(client.secret.clone()),
+                ferriskey_core::domain::authentication::client_authentication::ClientCredential::secret(
+                    client.secret.clone(),
+                ),
+                None,
                 TokenExchangeInput {
                     subject_token: subject_token.to_string(),
                     subject_token_type: ACCESS_TOKEN_URN.to_string(),

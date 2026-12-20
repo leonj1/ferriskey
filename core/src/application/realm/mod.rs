@@ -1,3 +1,9 @@
+use std::fmt::Display;
+
+use ferriskey_security::jwt::signing_keys::SigningKey;
+use futures::Stream;
+use uuid::Uuid;
+
 use crate::{
     ApplicationService,
     domain::{
@@ -15,9 +21,14 @@ use crate::{
             ports::{
                 CreateRealmInput, CreateRealmWithUserInput, DeleteRealmInput, GetRealmInput,
                 GetRealmSettingInput, ListResourceOwnersInput, RealmService,
-                ReplaceResourceOwnersInput, ResourceOwnerService, UpdateRealmInput,
-                UpdateRealmSettingInput,
+                ReplaceResourceOwnersInput, ResourceOwnerService, SigningKeyService,
+                UpdateRealmInput, UpdateRealmSettingInput,
             },
+        },
+        realm_transfer::{
+            bundle::BundlePassphrase,
+            ports::RealmTransferService,
+            value_objects::{ImportReport, RealmBundleStream},
         },
     },
 };
@@ -137,6 +148,68 @@ impl ResourceOwnerService for ApplicationService {
     ) -> Result<Vec<ResourceOwner>, CoreError> {
         self.resource_owner_service
             .replace_resource_owners(identity, input)
+            .await
+    }
+}
+
+impl SigningKeyService for ApplicationService {
+    async fn list_signing_keys(
+        &self,
+        identity: Identity,
+        realm_name: String,
+    ) -> Result<Vec<SigningKey>, CoreError> {
+        self.signing_key_service
+            .list_signing_keys(identity, realm_name)
+            .await
+    }
+
+    async fn rotate_signing_key(
+        &self,
+        identity: Identity,
+        realm_name: String,
+    ) -> Result<SigningKey, CoreError> {
+        self.signing_key_service
+            .rotate_signing_key(identity, realm_name)
+            .await
+    }
+
+    async fn revoke_signing_key(
+        &self,
+        identity: Identity,
+        realm_name: String,
+        kid: Uuid,
+    ) -> Result<SigningKey, CoreError> {
+        self.signing_key_service
+            .revoke_signing_key(identity, realm_name, kid)
+            .await
+    }
+}
+
+impl RealmTransferService for ApplicationService {
+    async fn export_realm(
+        &self,
+        identity: Identity,
+        realm_name: String,
+        passphrase: BundlePassphrase,
+    ) -> Result<RealmBundleStream, CoreError> {
+        self.realm_transfer_service
+            .export_realm(identity, realm_name, passphrase)
+            .await
+    }
+
+    async fn import_realm<S, B, E>(
+        &self,
+        identity: Identity,
+        passphrase: BundlePassphrase,
+        body: S,
+    ) -> Result<ImportReport, CoreError>
+    where
+        S: Stream<Item = Result<B, E>> + Send + Unpin,
+        B: AsRef<[u8]> + Send,
+        E: Display + Send,
+    {
+        self.realm_transfer_service
+            .import_realm(identity, passphrase, body)
             .await
     }
 }

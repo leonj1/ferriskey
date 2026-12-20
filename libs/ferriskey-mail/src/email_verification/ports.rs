@@ -14,6 +14,7 @@ pub struct CreateEmailVerificationTokenInput {
     pub user_id: Uuid,
     pub realm_id: Uuid,
     pub token_hash: String,
+    pub email: String,
     pub expires_at: DateTime<Utc>,
 }
 
@@ -50,6 +51,12 @@ pub trait EmailVerificationTokenRepository: Send + Sync {
     fn delete_by_user_id(
         &self,
         user: &Scoped<User>,
+    ) -> impl std::future::Future<Output = Result<u64, CoreError>> + Send;
+
+    fn delete_expired(
+        &self,
+        before: DateTime<Utc>,
+        limit: u64,
     ) -> impl std::future::Future<Output = Result<u64, CoreError>> + Send;
 }
 

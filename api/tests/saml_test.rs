@@ -122,8 +122,11 @@ mod tests {
         let svc = create_service(FerriskeyConfig {
             webhook_allow_private_endpoints: false,
             client_metadata_allow_private_endpoints: false,
+            revocation_allow_private_endpoints: false,
             config_cache_ttl_seconds: 0,
             password_hashing: PasswordHashingCost::default(),
+            refresh_token_format: Default::default(),
+            refresh_token_commit: Default::default(),
             webapp_url: "http://localhost:5555".to_string(),
             database: DatabaseConfig {
                 host: db_host,
@@ -134,6 +137,7 @@ mod tests {
                 schema: schema.clone(),
                 max_connections: 100,
                 min_connections: 5,
+                statement_timeout: None,
             },
         })
         .await

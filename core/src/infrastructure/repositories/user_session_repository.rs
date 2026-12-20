@@ -53,6 +53,16 @@ fn listing_select(
         .apply_if(filter.persistent, |select, value| {
             select.filter(Column::Persistent.eq(value))
         })
+        .apply_if(filter.active_only.then(Utc::now), |select, now| {
+            select.filter(Column::ExpiresAt.gt(now.naive_utc()))
+        })
+}
+
+fn factors_json(session: &UserSession) -> Result<serde_json::Value, SessionError> {
+    serde_json::to_value(&session.authentication_factors).map_err(|e| {
+        error!("Error serializing authentication factors: {:?}", e);
+        SessionError::UpdateError
+    })
 }
 
 impl From<crate::entity::user_sessions::Model> for UserSession {
@@ -74,6 +84,12 @@ impl From<crate::entity::user_sessions::Model> for UserSession {
             sso_token_hash: model.sso_token_hash,
             persistent: model.persistent,
             authenticated_at: model.authenticated_at.with_timezone(&Utc),
+            device_session_id: model.device_session_id,
+            authentication_factors: serde_json::from_value(model.authentication_factors)
+                .unwrap_or_else(|e| {
+                    error!(session_id = %model.id, error = %e, "Ignoring unreadable authentication factors");
+                    Vec::new()
+                }),
         }
     }
 }
@@ -103,6 +119,8 @@ impl UserSessionRepository for PostgresUserSessionRepository {
             sso_token_hash: Set(session.sso_token_hash.clone()),
             persistent: Set(session.persistent),
             authenticated_at: Set(session.authenticated_at.fixed_offset()),
+            device_session_id: Set(session.device_session_id),
+            authentication_factors: Set(factors_json(session)?),
         };
 
         model.insert(&self.db).await.map_err(|e| {
@@ -307,6 +325,10 @@ impl UserSessionRepository for PostgresUserSessionRepository {
                 crate::entity::user_sessions::Column::Persistent,
                 Expr::value(session.persistent),
             )
+            .col_expr(
+                crate::entity::user_sessions::Column::AuthenticationFactors,
+                Expr::value(factors_json(session)?),
+            )
             .filter(crate::entity::user_sessions::Column::Id.eq(session.id))
             .filter(crate::entity::user_sessions::Column::RealmId.eq(session.realm_id))
             .exec(&self.db)
@@ -343,6 +365,148 @@ impl UserSessionRepository for PostgresUserSessionRepository {
             })?;
 
         Ok(())
+    }
+
+    async fn attach_device(
+        &self,
+        session: &Scoped<UserSession>,
+        device_session_id: Uuid,
+    ) -> Result<(), SessionError> {
+        let result = crate::entity::user_sessions::Entity::update_many()
+            .col_expr(
+                crate::entity::user_sessions::Column::DeviceSessionId,
+                Expr::value(Some(device_session_id)),
+            )
+            .filter(crate::entity::user_sessions::Column::Id.eq(session.get().id))
+            .filter(crate::entity::user_sessions::Column::RealmId.eq(session.get().realm_id))
+            .exec(&self.db)
+            .await
+            .map_err(|e| {
+                error!("Error attaching a user session to a device: {:?}", e);
+                SessionError::UpdateError
+            })?;
+
+        if result.rows_affected == 0 {
+            return Err(SessionError::NotFound);
+        }
+
+        Ok(())
+    }
+
+    async fn detach_device(&self, session: &Scoped<UserSession>) -> Result<(), SessionError> {
+        crate::entity::user_sessions::Entity::update_many()
+            .col_expr(
+                crate::entity::user_sessions::Column::DeviceSessionId,
+                Expr::value(Option::<Uuid>::None),
+            )
+            .filter(crate::entity::user_sessions::Column::Id.eq(session.get().id))
+            .filter(crate::entity::user_sessions::Column::RealmId.eq(session.get().realm_id))
+            .exec(&self.db)
+            .await
+            .map_err(|e| {
+                error!("Error detaching a user session from its device: {:?}", e);
+                SessionError::UpdateError
+            })?;
+
+        Ok(())
+    }
+
+    async fn rotate_sso_token_hash(
+        &self,
+        session: &Scoped<UserSession>,
+        expected_sso_token_hash: &str,
+        expected_device_session_id: Uuid,
+        new_sso_token_hash: &str,
+    ) -> Result<(), SessionError> {
+        use crate::entity::user_sessions::{Column, Entity};
+
+        let result = Entity::update_many()
+            .col_expr(Column::SsoTokenHash, Expr::value(new_sso_token_hash))
+            .filter(Column::Id.eq(session.get().id))
+            .filter(Column::RealmId.eq(session.get().realm_id))
+            .filter(Column::SsoTokenHash.eq(expected_sso_token_hash))
+            .filter(Column::DeviceSessionId.eq(expected_device_session_id))
+            .exec(&self.db)
+            .await
+            .map_err(|e| {
+                error!("Error rotating sso_token_hash for user session: {:?}", e);
+                SessionError::UpdateError
+            })?;
+
+        if result.rows_affected == 0 {
+            return Err(SessionError::NotFound);
+        }
+
+        Ok(())
+    }
+
+    async fn detach_from_device(
+        &self,
+        session: &Scoped<UserSession>,
+        expected_device_session_id: Uuid,
+    ) -> Result<(), SessionError> {
+        use crate::entity::user_sessions::{Column, Entity};
+
+        let result = Entity::update_many()
+            .col_expr(Column::SsoTokenHash, Expr::value(Option::<String>::None))
+            .col_expr(Column::DeviceSessionId, Expr::value(Option::<Uuid>::None))
+            .filter(Column::Id.eq(session.get().id))
+            .filter(Column::RealmId.eq(session.get().realm_id))
+            .filter(Column::DeviceSessionId.eq(expected_device_session_id))
+            .exec(&self.db)
+            .await
+            .map_err(|e| {
+                error!("Error detaching a user session from its device: {:?}", e);
+                SessionError::UpdateError
+            })?;
+
+        if result.rows_affected == 0 {
+            return Err(SessionError::NotFound);
+        }
+
+        Ok(())
+    }
+
+    async fn find_resumable_by_device(
+        &self,
+        device_session_id: Uuid,
+        realm_id: Uuid,
+        active_sso_token_hash: Option<&str>,
+        limit: u64,
+    ) -> Result<Vec<UserSession>, SessionError> {
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let sessions = crate::entity::user_sessions::Entity::find()
+            .from_raw_sql(sea_orm::Statement::from_sql_and_values(
+                sea_orm::DbBackend::Postgres,
+                r#"SELECT * FROM (
+  SELECT DISTINCT ON (user_id) *
+  FROM user_sessions
+  WHERE device_session_id = $1 AND realm_id = $2
+    AND sso_token_hash IS NOT NULL AND expires_at > NOW()
+    AND EXISTS (
+      SELECT 1 FROM users WHERE users.id = user_sessions.user_id AND users.enabled
+    )
+  ORDER BY user_id, (sso_token_hash = $3) DESC NULLS LAST, last_seen_at DESC NULLS LAST,
+    created_at DESC, id
+) AS best
+ORDER BY (sso_token_hash = $3) DESC NULLS LAST, last_seen_at DESC NULLS LAST,
+  created_at DESC, id
+LIMIT $4"#,
+                [
+                    device_session_id.into(),
+                    realm_id.into(),
+                    active_sso_token_hash.map(str::to_owned).into(),
+                    limit.into(),
+                ],
+            ))
+            .all(&self.db)
+            .await
+            .map_err(|e| {
+                error!("Error listing the resumable sessions of a device: {:?}", e);
+                SessionError::NotFound
+            })?;
+
+        Ok(sessions.into_iter().map(UserSession::from).collect())
     }
 }
 
@@ -426,6 +590,21 @@ mod tests {
             sql.contains(r#""user_sessions"."created_at" < '2026-02-01 00:00:00.000000'"#),
             "{sql}"
         );
+    }
+
+    #[test]
+    fn active_only_leaves_out_the_expired_sessions() {
+        let active = sql(&SessionFilter {
+            active_only: true,
+            ..SessionFilter::default()
+        });
+        assert!(
+            active.contains(r#""user_sessions"."expires_at" > '"#),
+            "{active}"
+        );
+
+        let all = sql(&SessionFilter::default());
+        assert!(!all.contains(r#""expires_at" >"#), "{all}");
     }
 
     #[test]

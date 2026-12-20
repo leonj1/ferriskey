@@ -4,6 +4,7 @@ use thiserror::Error;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+use crate::authentication::assurance::FactorUse;
 use crate::common::pagination::DateRange;
 use crate::realm::RealmId;
 use crate::realm::scope::RealmOwned;
@@ -31,6 +32,9 @@ pub struct UserSession {
     pub persistent: bool,
     /// When the user last authenticated interactively in this session.
     pub authenticated_at: DateTime<Utc>,
+    pub device_session_id: Option<Uuid>,
+    /// The factors that interactive authentication answered.
+    pub authentication_factors: Vec<FactorUse>,
 }
 
 impl UserSession {
@@ -56,6 +60,8 @@ impl UserSession {
             sso_token_hash: None,
             persistent: false,
             authenticated_at: now,
+            device_session_id: None,
+            authentication_factors: Vec::new(),
         }
     }
 
@@ -94,6 +100,8 @@ pub struct SessionFilter {
     pub user_agent: Option<String>,
     pub persistent: Option<bool>,
     pub created: DateRange,
+    /// Leave out the sessions whose lifetime is over.
+    pub active_only: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, ToSchema)]
@@ -128,7 +136,7 @@ impl std::fmt::Display for SessionState {
     }
 }
 
-#[derive(Debug, Error)]
+#[derive(Debug, Clone, Error)]
 pub enum SessionError {
     #[error("Session not found")]
     NotFound,

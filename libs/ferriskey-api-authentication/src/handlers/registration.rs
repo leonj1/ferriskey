@@ -1,9 +1,11 @@
 use axum::extract::{Path, State};
+use axum::http::{HeaderMap, header::SET_COOKIE};
 use axum_cookie::CookieManager;
 use ferriskey_core::domain::{
     authentication::{
         entities::JwtToken,
         ports::AuthService,
+        services::{normalize_login_email, resolve_registration_username},
         value_objects::{RegisterUserInput, RegisterUserOutput, RegisterUserUrlContext},
     },
     realm::ports::RealmService,
@@ -14,6 +16,7 @@ use uuid::Uuid;
 use validator::Validate;
 
 use super::auth::root_scoped_base_url;
+use ferriskey_api_core::device_cookie::{attach_login, device_token};
 use ferriskey_api_core::request_context::RequestContext;
 use ferriskey_api_core::url::{FullUrl, WebappUrl};
 use ferriskey_api_core::{
@@ -26,8 +29,8 @@ use ferriskey_api_core::{
 
 #[derive(Debug, Serialize, Deserialize, Validate, ToSchema)]
 pub struct RegistrationRequest {
-    #[validate(length(min = 1, max = 255, message = "username is required"))]
-    pub username: String,
+    #[validate(length(max = 255, message = "username is too long"))]
+    pub username: Option<String>,
     #[validate(
         email(message = "email must be a valid address"),
         length(max = 255, message = "email is too long")
@@ -102,7 +105,7 @@ pub async fn registration_handler(
     request_context: RequestContext,
     cookie: CookieManager,
     ValidateJson(req): ValidateJson<RegistrationRequest>,
-) -> Result<Response<RegistrationResponse>, ApiError> {
+) -> Result<(HeaderMap, Response<RegistrationResponse>), ApiError> {
     let settings = state.service.get_login_settings(realm_name.clone()).await?;
 
     if !settings.user_registration_enabled {
@@ -113,12 +116,15 @@ pub async fn registration_handler(
         .get("FERRISKEY_SESSION")
         .and_then(|c| Uuid::parse_str(c.value()).ok());
 
+    let username =
+        resolve_registration_username(req.username.as_deref(), &normalize_login_email(&req.email));
+
     state
         .service
         .validate_password_policy_for_identity(
             realm_name.clone(),
             &req.password,
-            Some(req.username.trim()),
+            Some(&username),
             Some(req.email.trim()),
         )
         .await?;
@@ -142,15 +148,46 @@ pub async fn registration_handler(
         )
         .await?;
 
+    let device = device_token(&cookie);
+
     match output {
-        RegisterUserOutput::Authenticated(token) => Ok(Response::Created(
-            RegistrationResponse::Authenticated(token),
+        RegisterUserOutput::Authenticated(token) => Ok((
+            HeaderMap::new(),
+            Response::Created(RegistrationResponse::Authenticated(token)),
         )),
-        RegisterUserOutput::Redirect { url } => Ok(Response::Created(
-            RegistrationResponse::Redirect(RedirectRegistrationResponse { url }),
-        )),
-        RegisterUserOutput::PendingAction { message, user_id } => Ok(Response::Created(
-            RegistrationResponse::PendingAction(PendingActionResponse { message, user_id }),
+        RegisterUserOutput::Redirect { url, sso_cookie } => {
+            let mut headers = HeaderMap::new();
+
+            if let Some(cookie) = sso_cookie {
+                let is_secure = base_url.starts_with("https");
+                attach_login(
+                    &state,
+                    &realm_name,
+                    device,
+                    &cookie.secret,
+                    is_secure,
+                    &mut headers,
+                )
+                .await;
+                headers.append(
+                    SET_COOKIE,
+                    crate::sso_cookie::set(cookie.secret, cookie.max_age_secs, is_secure)?,
+                );
+            }
+
+            Ok((
+                headers,
+                Response::Created(RegistrationResponse::Redirect(
+                    RedirectRegistrationResponse { url },
+                )),
+            ))
+        }
+        RegisterUserOutput::PendingAction { message, user_id } => Ok((
+            HeaderMap::new(),
+            Response::Created(RegistrationResponse::PendingAction(PendingActionResponse {
+                message,
+                user_id,
+            })),
         )),
     }
 }
@@ -172,7 +209,7 @@ mod tests {
         }"#;
 
         let request: RegistrationRequest = serde_json::from_str(json).unwrap();
-        assert_eq!(request.username, "testuser");
+        assert_eq!(request.username.as_deref(), Some("testuser"));
         assert_eq!(request.email, "test@example.com");
         assert_eq!(request.password, "password123");
         assert_eq!(request.first_name, Some("John".to_string()));
@@ -185,15 +222,37 @@ mod tests {
 
         assert!(
             parsed.is_err(),
-            "username, email and password are required: a bare body must not deserialize into empty strings"
+            "email and password are required: a bare body must not deserialize into empty strings"
         );
     }
 
     #[test]
-    fn a_blank_username_or_malformed_email_is_refused() {
+    fn a_body_without_username_is_valid_and_leaves_the_choice_to_the_server() {
         let request: RegistrationRequest =
-            serde_json::from_str(r#"{"username": "", "email": "not-an-address", "password": "x"}"#)
-                .expect("the shape is valid, the values are not");
+            serde_json::from_str(r#"{"email": "contact@a.fr", "password": "password123"}"#)
+                .expect("a username is optional");
+
+        assert_eq!(request.username, None);
+        assert!(request.validate().is_ok());
+    }
+
+    #[test]
+    fn a_blank_username_is_valid_and_left_to_the_server_to_fill_from_the_email() {
+        let request: RegistrationRequest = serde_json::from_str(
+            r#"{"username": "", "email": "contact@a.fr", "password": "password123"}"#,
+        )
+        .expect("a blank username is accepted");
+
+        assert!(request.validate().is_ok());
+    }
+
+    #[test]
+    fn a_malformed_email_or_an_oversized_username_is_refused() {
+        let oversized = "u".repeat(256);
+        let body =
+            format!(r#"{{"username": "{oversized}", "email": "not-an-address", "password": "x"}}"#);
+        let request: RegistrationRequest =
+            serde_json::from_str(&body).expect("the shape is valid, the values are not");
 
         let errors = request.validate().expect_err("validation must reject this");
         let fields = errors.field_errors();

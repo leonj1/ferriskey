@@ -61,6 +61,12 @@ pub enum CoreError {
     #[error("Invalid SAML configuration: {0}")]
     InvalidSamlConfig(String),
 
+    #[error("Invalid client authentication settings: {0}")]
+    InvalidClientAuthentication(String),
+
+    #[error("Invalid certificate: {0}")]
+    InvalidCertificate(String),
+
     #[error("No SAML attribute mapper is registered under this identifier")]
     SamlAttributeMapperNotFound,
 
@@ -184,6 +190,12 @@ pub enum CoreError {
     /// demands (OIDC `max_age`).
     #[error("Re-authentication required")]
     ReauthenticationRequired,
+
+    #[error("Device session not found")]
+    DeviceSessionNotFound,
+
+    #[error("Account selection required")]
+    AccountSelectionRequired,
 
     #[error("Invalid session")]
     InvalidSession,
@@ -354,6 +366,9 @@ pub enum CoreError {
     #[error("code_verifier is required")]
     CodeVerifierMissing,
 
+    #[error("code_verifier sent for a code issued without code_challenge")]
+    CodeVerifierWithoutChallenge,
+
     #[error("User not found")]
     UserNotFound,
 
@@ -368,6 +383,14 @@ pub enum CoreError {
 
     #[error("Invalid target resource")]
     InvalidTarget,
+
+    #[error("The request_uri is unknown, expired or already used")]
+    InvalidRequestUri,
+
+    #[error("This client must push its authorization requests")]
+    PushedAuthorizationRequired,
+    #[error("The essential authentication context requested cannot be met")]
+    UnmetAuthenticationRequirements,
 
     #[error("User account is disabled")]
     UserDisabled,
@@ -414,6 +437,12 @@ pub enum CoreError {
     #[error("Invalid portal layout tree: {0}")]
     PortalLayoutInvalidTree(String),
 
+    #[error("Portal tree cannot be written into a stylesheet: {0}")]
+    PortalTreeUnsafeStyle(String),
+
+    #[error("Portal tree contains an invalid block: {0}")]
+    PortalTreeInvalidBlock(String),
+
     #[error("Password policy violated: {0}")]
     PasswordPolicyViolation(String),
 
@@ -437,6 +466,26 @@ pub enum CoreError {
 
     #[error("Authorization is not enabled for this realm")]
     AuthorizationNotEnabled,
+
+    #[error("Invalid client secret grace period: {0}")]
+    InvalidSecretGracePeriod(String),
+
+    #[error("This client has no secret to rotate")]
+    ClientHasNoSecret,
+    #[error("Invalid realm bundle: {0}")]
+    InvalidRealmBundle(String),
+
+    #[error("The realm bundle conflicts with this instance: {0}")]
+    RealmBundleConflict(String),
+
+    #[error("The realm bundle carries no active signing key")]
+    RealmBundleWithoutKeys,
+
+    #[error("The bundle passphrase must hold 16 to 1024 printable ASCII characters")]
+    InvalidBundlePassphrase,
+
+    #[error("The master realm cannot be exported or imported")]
+    MasterRealmNotTransferable,
 }
 
 /// One problem a policy engine found in a realm's authorization rules.
@@ -473,6 +522,8 @@ impl CoreError {
             CoreError::TokenExchangePolicyAlreadyExists => "token_exchange_policy_already_exists",
             CoreError::SamlConfigNotFound => "saml_config_not_found",
             CoreError::InvalidSamlConfig(_) => "invalid_saml_config",
+            CoreError::InvalidClientAuthentication(_) => "invalid_client_authentication",
+            CoreError::InvalidCertificate(_) => "invalid_certificate",
             CoreError::SamlAttributeMapperNotFound => "saml_attribute_mapper_not_found",
             CoreError::InvalidSamlAttributeMapper(_) => "invalid_saml_attribute_mapper",
             CoreError::InvalidClient => "invalid_client",
@@ -513,6 +564,8 @@ impl CoreError {
             CoreError::SessionNotFound => "session_not_found",
             CoreError::SessionExpired => "session_expired",
             CoreError::ReauthenticationRequired => "reauthentication_required",
+            CoreError::DeviceSessionNotFound => "device_session_not_found",
+            CoreError::AccountSelectionRequired => "account_selection_required",
             CoreError::InvalidSession => "invalid_session",
             CoreError::SessionCreateError => "session_create_error",
             CoreError::SessionDeleteError => "session_delete_error",
@@ -567,11 +620,15 @@ impl CoreError {
             CoreError::InvalidCodeVerifier => "invalid_code_verifier",
             CoreError::CodeChallengeMissing => "code_challenge_missing",
             CoreError::CodeVerifierMissing => "code_verifier_missing",
+            CoreError::CodeVerifierWithoutChallenge => "code_verifier_without_challenge",
             CoreError::UserNotFound => "user_not_found",
             CoreError::ClientNotFound => "client_not_found",
             CoreError::HintsNotFound => "hints_not_found",
             CoreError::InvalidScope(_) => "invalid_scope",
             CoreError::InvalidTarget => "invalid_target",
+            CoreError::InvalidRequestUri => "invalid_request_uri",
+            CoreError::PushedAuthorizationRequired => "pushed_authorization_required",
+            CoreError::UnmetAuthenticationRequirements => "unmet_authentication_requirements",
             CoreError::UserDisabled => "user_disabled",
             CoreError::AccountLocked => "account_locked",
             CoreError::ClientUnderMaintenance(_) => "client_under_maintenance",
@@ -589,6 +646,8 @@ impl CoreError {
             CoreError::PortalLayoutDefault => "portal_layout_default",
             CoreError::PortalLayoutInUse => "portal_layout_in_use",
             CoreError::PortalLayoutInvalidTree(_) => "portal_layout_invalid_tree",
+            CoreError::PortalTreeUnsafeStyle(_) => "portal_tree_unsafe_style",
+            CoreError::PortalTreeInvalidBlock(_) => "portal_tree_invalid_block",
             CoreError::PasswordPolicyViolation(_) => "password_policy_violation",
             CoreError::InvalidPasswordHash(_) => "invalid_password_hash",
             CoreError::PasswordCredentialAlreadyExists => "password_credential_already_exists",
@@ -597,6 +656,13 @@ impl CoreError {
             CoreError::AuthorizationTemplateInUse => "authorization_template_in_use",
             CoreError::InvalidAuthorizationRequest(_) => "invalid_authorization_request",
             CoreError::AuthorizationNotEnabled => "authorization_not_enabled",
+            CoreError::InvalidSecretGracePeriod(_) => "invalid_secret_grace_period",
+            CoreError::ClientHasNoSecret => "client_has_no_secret",
+            CoreError::InvalidRealmBundle(_) => "invalid_realm_bundle",
+            CoreError::RealmBundleConflict(_) => "realm_bundle_conflict",
+            CoreError::RealmBundleWithoutKeys => "realm_bundle_without_keys",
+            CoreError::InvalidBundlePassphrase => "invalid_bundle_passphrase",
+            CoreError::MasterRealmNotTransferable => "master_realm_not_transferable",
         }
     }
 }
@@ -666,6 +732,14 @@ mod tests {
             (
                 CoreError::InvalidSamlConfig(payload.clone()),
                 "invalid_saml_config",
+            ),
+            (
+                CoreError::InvalidClientAuthentication(payload.clone()),
+                "invalid_client_authentication",
+            ),
+            (
+                CoreError::InvalidCertificate(payload.clone()),
+                "invalid_certificate",
             ),
             (
                 CoreError::SamlAttributeMapperNotFound,
@@ -741,6 +815,11 @@ mod tests {
             (
                 CoreError::ReauthenticationRequired,
                 "reauthentication_required",
+            ),
+            (CoreError::DeviceSessionNotFound, "device_session_not_found"),
+            (
+                CoreError::AccountSelectionRequired,
+                "account_selection_required",
             ),
             (CoreError::InvalidSession, "invalid_session"),
             (CoreError::SessionCreateError, "session_create_error"),
@@ -877,11 +956,24 @@ mod tests {
             (CoreError::InvalidCodeVerifier, "invalid_code_verifier"),
             (CoreError::CodeChallengeMissing, "code_challenge_missing"),
             (CoreError::CodeVerifierMissing, "code_verifier_missing"),
+            (
+                CoreError::CodeVerifierWithoutChallenge,
+                "code_verifier_without_challenge",
+            ),
             (CoreError::UserNotFound, "user_not_found"),
             (CoreError::ClientNotFound, "client_not_found"),
             (CoreError::HintsNotFound, "hints_not_found"),
             (CoreError::InvalidScope(payload.clone()), "invalid_scope"),
             (CoreError::InvalidTarget, "invalid_target"),
+            (CoreError::InvalidRequestUri, "invalid_request_uri"),
+            (
+                CoreError::PushedAuthorizationRequired,
+                "pushed_authorization_required",
+            ),
+            (
+                CoreError::UnmetAuthenticationRequirements,
+                "unmet_authentication_requirements",
+            ),
             (CoreError::UserDisabled, "user_disabled"),
             (CoreError::AccountLocked, "account_locked"),
             (
@@ -922,6 +1014,14 @@ mod tests {
                 "portal_layout_invalid_tree",
             ),
             (
+                CoreError::PortalTreeUnsafeStyle(payload.clone()),
+                "portal_tree_unsafe_style",
+            ),
+            (
+                CoreError::PortalTreeInvalidBlock(payload.clone()),
+                "portal_tree_invalid_block",
+            ),
+            (
                 CoreError::PasswordPolicyViolation(payload.clone()),
                 "password_policy_violation",
             ),
@@ -949,6 +1049,31 @@ mod tests {
             (
                 CoreError::AuthorizationNotEnabled,
                 "authorization_not_enabled",
+            ),
+            (
+                CoreError::InvalidSecretGracePeriod(String::new()),
+                "invalid_secret_grace_period",
+            ),
+            (CoreError::ClientHasNoSecret, "client_has_no_secret"),
+            (
+                CoreError::InvalidRealmBundle(String::new()),
+                "invalid_realm_bundle",
+            ),
+            (
+                CoreError::RealmBundleConflict(String::new()),
+                "realm_bundle_conflict",
+            ),
+            (
+                CoreError::RealmBundleWithoutKeys,
+                "realm_bundle_without_keys",
+            ),
+            (
+                CoreError::InvalidBundlePassphrase,
+                "invalid_bundle_passphrase",
+            ),
+            (
+                CoreError::MasterRealmNotTransferable,
+                "master_realm_not_transferable",
             ),
         ]
     }
@@ -981,7 +1106,7 @@ mod tests {
 
     #[test]
     fn reason_codes_cover_every_variant() {
-        assert_eq!(every_variant_with_expected_reason().len(), 133);
+        assert_eq!(every_variant_with_expected_reason().len(), 150);
     }
 
     #[test]

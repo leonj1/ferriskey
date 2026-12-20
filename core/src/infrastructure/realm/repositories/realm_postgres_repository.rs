@@ -21,6 +21,7 @@ use crate::domain::realm::{
 };
 use crate::entity::realms;
 use crate::infrastructure::pagination::{SortColumn, contains, paginate};
+use ferriskey_domain::authentication::assurance::AcrLoaMap;
 use ferriskey_domain::realm::LoginAliases;
 use tracing::{error, info_span};
 
@@ -287,6 +288,12 @@ impl RealmRepository for PostgresRealmRepository {
         dcr_enabled: Option<bool>,
         cimd_allowed_hosts: Option<Vec<String>>,
         allowed_resources: Option<Vec<String>>,
+        account_chooser_enabled: Option<bool>,
+        account_chooser_show_email: Option<bool>,
+        require_pushed_authorization_requests: Option<bool>,
+        require_client_certificate_authentication: Option<bool>,
+        require_certificate_bound_access_tokens: Option<bool>,
+        acr_loa_map: Option<AcrLoaMap>,
     ) -> Result<RealmSetting, CoreError> {
         let realm_setting = crate::entity::realm_settings::Entity::find()
             .filter(crate::entity::realm_settings::Column::RealmId.eq::<Uuid>(realm_id.into()))
@@ -434,9 +441,32 @@ impl RealmRepository for PostgresRealmRepository {
             realm_setting.cimd_allowed_hosts = Set(cimd_allowed_hosts);
         }
 
+        if let Some(account_chooser_enabled) = account_chooser_enabled {
+            realm_setting.account_chooser_enabled = Set(account_chooser_enabled);
+        }
+
+        if let Some(account_chooser_show_email) = account_chooser_show_email {
+            realm_setting.account_chooser_show_email = Set(account_chooser_show_email);
+        }
+
         let retained_resources = allowed_resources.clone();
         if let Some(allowed_resources) = allowed_resources {
             realm_setting.allowed_resources = Set(allowed_resources);
+        }
+
+        if let Some(required) = require_pushed_authorization_requests {
+            realm_setting.require_pushed_authorization_requests = Set(required);
+        }
+        if let Some(required) = require_client_certificate_authentication {
+            realm_setting.require_client_certificate_authentication = Set(required);
+        }
+        if let Some(required) = require_certificate_bound_access_tokens {
+            realm_setting.require_certificate_bound_access_tokens = Set(required);
+        }
+        if let Some(acr_loa_map) = acr_loa_map {
+            realm_setting.acr_loa_map =
+                Set(serde_json::to_value(&acr_loa_map)
+                    .map_err(|_| CoreError::InternalServerError)?);
         }
 
         let txn = self

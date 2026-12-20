@@ -12,7 +12,8 @@ use crate::domain::realm::entities::RealmScope;
 pub struct TokenExchangeParams {
     pub realm: RealmScope,
     pub client_id: String,
-    pub client_secret: Option<String>,
+    pub client_credential: crate::domain::authentication::client_authentication::ClientCredential,
+    pub client_certificate: Option<crate::domain::certificate::ClientCertificate>,
     pub input: TokenExchangeInput,
 }
 

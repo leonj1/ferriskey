@@ -12,6 +12,8 @@ import RealmMcpTab, { type McpDraft } from './realm-mcp-tab'
 import type { OwnerClientOption } from '../resource-owners'
 import RealmPasswordPolicyTab, { type PolicyDraft } from './realm-password-policy-tab'
 import RealmMaintenanceTab from './realm-maintenance-tab'
+import RealmCertificatesTab, { type RealmCertificatesTabProps } from './realm-certificates-tab'
+import RealmSigningKeysTab, { type RealmSigningKeysTabProps } from './realm-signing-keys-tab'
 import { REALM_NAMESPACE } from '../realm-namespace'
 
 type Realm = Schemas.Realm
@@ -42,6 +44,8 @@ export interface PageRealmSettingsProps {
   isSearchingMaintenanceRoles: boolean
   whitelistedUserIds: string[]
   whitelistedRoleIds: string[]
+  signingKeys: RealmSigningKeysTabProps
+  certificates: RealmCertificatesTabProps
   dirtyCount: number
   canSave: boolean
   onDisplayNameChange: (v: string) => void
@@ -82,6 +86,8 @@ export default function PageRealmSettings({
   isSearchingMaintenanceRoles,
   whitelistedUserIds,
   whitelistedRoleIds,
+  signingKeys,
+  certificates,
   dirtyCount,
   canSave,
   onDisplayNameChange,
@@ -167,6 +173,8 @@ export default function PageRealmSettings({
             <RealmTokensTab value={tokensValue} onChange={onTokensChange} />
           )}
 
+          {tab === 'certificates' && <RealmCertificatesTab key={realm.name} {...certificates} />}
+
           {tab === 'mcp' && <RealmMcpTab value={mcp} ownerClients={mcpOwnerClients} onChange={onMcpChange} />}
 
           {tab === 'password-policy' &&
@@ -205,6 +213,8 @@ export default function PageRealmSettings({
               onRolesChange={onWhitelistedRolesChange}
             />
           )}
+
+          {tab === 'keys' && <RealmSigningKeysTab {...signingKeys} />}
         </div>
       </PageTabs>
 

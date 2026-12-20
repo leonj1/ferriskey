@@ -3,7 +3,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use reqwest::{Client, StatusCode, Url, redirect};
 use tokio::sync::{Semaphore, mpsc};
@@ -41,9 +41,35 @@ pub struct DeliveryJob {
     pub secret: String,
     pub body: Arc<Vec<u8>>,
     pub attempt_count: u32,
-    pub elapsed: Duration,
+    pub created_at: DateTime<Utc>,
     pub policy: RetryPolicy,
     pub private_endpoints: PrivateEndpoints,
+}
+
+/// What a delivery attempt is recorded against, whether or not a request was sent.
+#[derive(Debug, Clone)]
+pub struct AttemptContext {
+    pub delivery_id: WebhookDeliveryId,
+    pub realm_id: RealmId,
+    pub webhook_id: Uuid,
+    pub event: WebhookTrigger,
+    pub attempt_count: u32,
+    pub created_at: DateTime<Utc>,
+    pub policy: RetryPolicy,
+}
+
+impl DeliveryJob {
+    fn context(&self) -> AttemptContext {
+        AttemptContext {
+            delivery_id: self.delivery_id,
+            realm_id: self.realm_id,
+            webhook_id: self.webhook_id,
+            event: self.event.clone(),
+            attempt_count: self.attempt_count,
+            created_at: self.created_at,
+            policy: self.policy,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,26 +137,42 @@ where
     S: SecurityEventRepository,
 {
     let at = Utc::now();
+    let context = job.context();
 
-    let failure = match attempt_delivery(&job).await {
+    match attempt_delivery(&job).await {
         Ok(status_code) => {
             record(
                 deliveries,
-                &job,
+                &context,
                 DeliveryOutcome::Succeeded { at, status_code },
             )
             .await;
-            return;
         }
-        Err(failure) => failure,
-    };
+        Err(failure) => {
+            record_failed_attempt(&context, failure.error_code(), deliveries, security_events)
+                .await;
+        }
+    }
+}
 
-    let error = failure.error_code();
+/// Counts one failed attempt: schedules the next one while the retry policy allows it,
+/// otherwise marks the delivery exhausted and records a security event.
+pub async fn record_failed_attempt<D, S>(
+    job: &AttemptContext,
+    error: DeliveryErrorCode,
+    deliveries: &D,
+    security_events: &S,
+) where
+    D: WebhookDeliveryRepository,
+    S: SecurityEventRepository,
+{
+    let at = Utc::now();
     let attempt_count = job.attempt_count.saturating_add(1);
 
     let next_delay = if error.is_retryable() {
+        let age = (at - job.created_at).to_std().unwrap_or(Duration::ZERO);
         job.policy
-            .next_attempt_delay(attempt_count, job.elapsed, &mut rand::rng())
+            .next_attempt_delay(attempt_count, age, &mut rand::rng())
             .and_then(|delay| chrono::Duration::from_std(delay).ok())
     } else {
         None
@@ -148,7 +190,7 @@ where
             );
             record(
                 deliveries,
-                &job,
+                job,
                 DeliveryOutcome::Retrying {
                     at,
                     next_attempt_at: at + delay,
@@ -168,7 +210,7 @@ where
             );
             record(
                 deliveries,
-                &job,
+                job,
                 DeliveryOutcome::Exhausted {
                     at,
                     error,
@@ -176,12 +218,12 @@ where
                 },
             )
             .await;
-            emit_exhausted_event(security_events, &job, error).await;
+            emit_exhausted_event(security_events, job, error).await;
         }
     }
 }
 
-async fn record<D>(deliveries: &D, job: &DeliveryJob, outcome: DeliveryOutcome)
+async fn record<D>(deliveries: &D, job: &AttemptContext, outcome: DeliveryOutcome)
 where
     D: WebhookDeliveryRepository,
 {
@@ -195,8 +237,11 @@ where
     }
 }
 
-async fn emit_exhausted_event<S>(security_events: &S, job: &DeliveryJob, error: DeliveryErrorCode)
-where
+async fn emit_exhausted_event<S>(
+    security_events: &S,
+    job: &AttemptContext,
+    error: DeliveryErrorCode,
+) where
     S: SecurityEventRepository,
 {
     let event = SecurityEvent::without_actor(
@@ -306,7 +351,85 @@ async fn attempt_delivery(job: &DeliveryJob) -> Result<u16, DeliveryFailure> {
 
 #[cfg(test)]
 mod tests {
+    use ferriskey_seawatch::ports::MockSecurityEventRepository;
+
     use super::*;
+    use crate::domain::webhook::ports::MockWebhookDeliveryRepository;
+
+    fn attempt_created(age: chrono::Duration) -> AttemptContext {
+        AttemptContext {
+            delivery_id: WebhookDeliveryId::new(),
+            realm_id: RealmId::default(),
+            webhook_id: Uuid::nil(),
+            event: WebhookTrigger::UserCreated,
+            attempt_count: 0,
+            created_at: Utc::now() - age,
+            policy: RetryPolicy::SYSTEM_DEFAULT,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failure_past_the_total_delay_exhausts_the_delivery() {
+        let mut deliveries = MockWebhookDeliveryRepository::new();
+        deliveries
+            .expect_record_outcome()
+            .withf(|_, outcome| matches!(outcome, DeliveryOutcome::Exhausted { .. }))
+            .times(1)
+            .returning(|_, _| Box::pin(async { Ok(()) }));
+        let mut security_events = MockSecurityEventRepository::new();
+        security_events
+            .expect_store_event()
+            .times(1)
+            .returning(|_| Box::pin(async { Ok(()) }));
+        let past_the_limit = RetryPolicy::SYSTEM_DEFAULT.max_total_delay() + Duration::from_secs(1);
+        let age = chrono::Duration::from_std(past_the_limit).expect("age");
+
+        record_failed_attempt(
+            &attempt_created(age),
+            DeliveryErrorCode::Transport,
+            &deliveries,
+            &security_events,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_delivery_dated_in_the_future_is_retried_rather_than_panicking() {
+        let mut deliveries = MockWebhookDeliveryRepository::new();
+        deliveries
+            .expect_record_outcome()
+            .withf(|_, outcome| matches!(outcome, DeliveryOutcome::Retrying { .. }))
+            .times(1)
+            .returning(|_, _| Box::pin(async { Ok(()) }));
+        let security_events = MockSecurityEventRepository::new();
+
+        record_failed_attempt(
+            &attempt_created(chrono::Duration::hours(-1)),
+            DeliveryErrorCode::Transport,
+            &deliveries,
+            &security_events,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_failure_within_the_total_delay_schedules_another_attempt() {
+        let mut deliveries = MockWebhookDeliveryRepository::new();
+        deliveries
+            .expect_record_outcome()
+            .withf(|_, outcome| matches!(outcome, DeliveryOutcome::Retrying { .. }))
+            .times(1)
+            .returning(|_, _| Box::pin(async { Ok(()) }));
+        let security_events = MockSecurityEventRepository::new();
+
+        record_failed_attempt(
+            &attempt_created(chrono::Duration::seconds(10)),
+            DeliveryErrorCode::Transport,
+            &deliveries,
+            &security_events,
+        )
+        .await;
+    }
 
     #[test]
     fn every_failure_maps_to_its_persisted_error_code() {

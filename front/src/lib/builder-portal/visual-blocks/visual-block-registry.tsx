@@ -2,6 +2,8 @@ import type { CSSProperties, ReactNode } from 'react'
 import { Ban, KeyRound, LayoutTemplate, Mail } from 'lucide-react'
 import type { BuilderNode, ComponentDefinition } from '../../builder-core'
 import { useBuilderContext } from '../../builder-core'
+import { BrandPanelBlock } from '../components/brand-panel-block'
+import { AccountListBlock } from '../components/account-list-block'
 import { PortalInput } from '../components/portal-input'
 import {
   buttonStyle,
@@ -21,7 +23,6 @@ import {
   magicLinkButtonStyle,
   orderStyle,
   passkeyButtonStyle,
-  resolveAutoComplete,
   resolveInputName,
   resolveInputType,
   textStyle,
@@ -33,6 +34,7 @@ import {
   ConsentScopesBlock,
   treeToReactNode,
 } from '../renderer'
+import { resolveAutoComplete } from '../autocomplete'
 import { InlineTextEditor } from './inline-text-editor'
 
 /**
@@ -151,6 +153,15 @@ export function renderVisualBlock(
       return <EditableHeading node={node} isSelected={isSelected} />
     case 'text':
       return <EditableText node={node} isSelected={isSelected} />
+    case 'brand_panel':
+      return (
+        <BrandPanelBlock
+          node={node}
+          orderStyle={orderStyle(node)}
+          chromeStyle={chromeStyle(isSelected)}
+          showPlaceholder
+        />
+      )
     case 'image':
       return <ImageBlock node={node} isSelected={isSelected} />
     case 'spacer':
@@ -184,6 +195,12 @@ export function renderVisualBlock(
       return (
         <div style={chromeStyle(isSelected)}>
           <ConsentScopesBlock node={node} options={{}} />
+        </div>
+      )
+    case 'account_list':
+      return (
+        <div style={chromeStyle(isSelected)}>
+          <AccountListBlock node={node} orderStyle={orderStyle(node)} />
         </div>
       )
     case 'identity_providers':

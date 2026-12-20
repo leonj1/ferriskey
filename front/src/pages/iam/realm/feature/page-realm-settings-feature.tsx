@@ -13,6 +13,19 @@ import {
 } from '@/api/realm.api'
 import { useGetClients } from '@/api/client.api'
 import { useGetResourceOwners, useUpdateResourceOwners } from '@/api/resource-owners.api'
+import {
+  useGetSigningKeys,
+  useRevokeSigningKey,
+  useRotateSigningKey,
+} from '@/api/signing-keys.api'
+import {
+  useCreateTrustAnchor,
+  useDeleteTrustAnchor,
+  useGetAdvertisedAuthentication,
+  useGetTrustAnchors,
+  useUpdateTrustAnchor,
+} from '@/api/trust-anchors.api'
+import { certificateHandling } from '@/lib/certificate-handling'
 import { useUserPicker } from '@/hooks/use-user-picker'
 import { useRolePicker } from '@/hooks/use-role-picker'
 import {
@@ -34,6 +47,14 @@ import type { LoginDraft } from '../ui/realm-login-tab'
 import type { TokensDraft } from '../ui/realm-tokens-tab'
 import type { McpDraft } from '../ui/realm-mcp-tab'
 import type { PolicyDraft } from '../ui/realm-password-policy-tab'
+import {
+  NO_CERTIFICATE_RULES,
+  certificateRulesBody,
+  createTrustAnchorBody,
+  updateTrustAnchorBody,
+  type CertificateRulesDraft,
+  type TrustAnchorDraft,
+} from '../trust-anchors'
 import { REALM_NAMESPACE } from '../realm-namespace'
 import { invalidEntries, isValidCimdHost, isValidResource } from '../mcp-validation'
 import { useDraft } from './use-draft'
@@ -51,9 +72,11 @@ const REALM_TABS = [
   { key: 'general', labelKey: 'settings.tabs.general' },
   { key: 'login', labelKey: 'settings.tabs.login' },
   { key: 'tokens', labelKey: 'settings.tabs.tokens' },
+  { key: 'certificates', labelKey: 'settings.tabs.certificates' },
   { key: 'mcp', labelKey: 'settings.tabs.mcp' },
   { key: 'password-policy', labelKey: 'settings.tabs.password_policy' },
   { key: 'maintenance', labelKey: 'settings.tabs.maintenance' },
+  { key: 'keys', labelKey: 'settings.tabs.keys' },
 ] as const
 
 const MASTER_REALM_OVERVIEW_URL = '/realms/master/overview'
@@ -71,6 +94,8 @@ const DEFAULT_LOGIN: LoginDraft = {
   passkey: false,
   magicLink: false,
   magicLinkTtl: 15,
+  accountChooser: false,
+  accountChooserShowEmail: false,
   loginAliases: ['username'],
 }
 
@@ -89,6 +114,7 @@ const DEFAULT_MCP: McpDraft = {
   cimdAllowedHosts: [],
   allowedResources: [],
   owners: {},
+  requirePushedAuthorizationRequests: false,
 }
 
 const DEFAULT_POLICY: PolicyDraft = {
@@ -131,6 +157,27 @@ export default function PageRealmSettingsFeature() {
   const { mutate: deleteRealm } = useDeleteRealm()
   const { mutate: addWhitelistEntry } = useAddRealmWhitelistEntry()
   const { mutate: removeWhitelistEntry } = useRemoveRealmWhitelistEntry()
+  const {
+    data: signingKeysData,
+    isLoading: signingKeysLoading,
+    isError: signingKeysError,
+  } = useGetSigningKeys({ realm })
+  const { mutate: rotateSigningKey, isPending: rotatingSigningKey } = useRotateSigningKey()
+  const { mutate: revokeSigningKey, isPending: revokingSigningKey } = useRevokeSigningKey()
+
+  const {
+    data: trustAnchorsData,
+    isLoading: trustAnchorsLoading,
+    isError: trustAnchorsError,
+  } = useGetTrustAnchors({ realm })
+  const {
+    data: discovery,
+    isError: discoveryFailed,
+    refetch: askDiscoveryAgain,
+  } = useGetAdvertisedAuthentication({ realm })
+  const { mutate: createTrustAnchor, isPending: creatingTrustAnchor } = useCreateTrustAnchor()
+  const { mutate: updateTrustAnchor, isPending: updatingTrustAnchor } = useUpdateTrustAnchor()
+  const { mutate: deleteTrustAnchor, isPending: deletingTrustAnchor } = useDeleteTrustAnchor()
 
   const translatedTabs = useMemo(
     () => REALM_TABS.map((item) => ({ key: item.key, label: t(item.labelKey) })),
@@ -156,6 +203,8 @@ export default function PageRealmSettingsFeature() {
         passkey: loginSettings.passkey_enabled,
         magicLink: loginSettings.magic_link_enabled,
         magicLinkTtl: loginSettings.magic_link_ttl,
+        accountChooser: settings?.account_chooser_enabled ?? loginSettings.account_chooser_enabled,
+        accountChooserShowEmail: settings?.account_chooser_show_email ?? false,
         loginAliases:
           loginSettings.login_aliases.length > 0
             ? loginSettings.login_aliases
@@ -180,6 +229,17 @@ export default function PageRealmSettingsFeature() {
     pristineTokens
   )
 
+  const pristineRules: CertificateRulesDraft = settings
+    ? {
+        requireCertificateAuthentication: settings.require_client_certificate_authentication,
+        requireBoundAccessTokens: settings.require_certificate_bound_access_tokens,
+      }
+    : NO_CERTIFICATE_RULES
+  const rules = useDraft(
+    settings ? `${settings.id}:${settings.updated_at}` : '',
+    pristineRules
+  )
+
   const pristineMcp: McpDraft = settings
     ? {
         cimdEnabled: settings.cimd_enabled,
@@ -187,6 +247,7 @@ export default function PageRealmSettingsFeature() {
         cimdAllowedHosts: settings.cimd_allowed_hosts,
         allowedResources: settings.allowed_resources,
         owners: ownersFromList(ownersData?.data ?? []),
+        requirePushedAuthorizationRequests: settings.require_pushed_authorization_requests,
       }
     : DEFAULT_MCP
   const mcp = useDraft(
@@ -263,17 +324,24 @@ export default function PageRealmSettingsFeature() {
     login.value.passkey !== pristineLogin.passkey ||
     login.value.magicLink !== pristineLogin.magicLink ||
     login.value.magicLinkTtl !== pristineLogin.magicLinkTtl ||
+    login.value.accountChooser !== pristineLogin.accountChooser ||
+    login.value.accountChooserShowEmail !== pristineLogin.accountChooserShowEmail ||
     login.value.loginAliases.join() !== pristineLogin.loginAliases.join()
   const tokensDirty =
     tokensDraft.value.accessTokenLifetime !== pristineTokens.accessTokenLifetime ||
     tokensDraft.value.refreshTokenLifetime !== pristineTokens.refreshTokenLifetime ||
     tokensDraft.value.idTokenLifetime !== pristineTokens.idTokenLifetime ||
     tokensDraft.value.temporaryTokenLifetime !== pristineTokens.temporaryTokenLifetime
+  const rulesDirty =
+    rules.value.requireCertificateAuthentication !== pristineRules.requireCertificateAuthentication ||
+    rules.value.requireBoundAccessTokens !== pristineRules.requireBoundAccessTokens
   const mcpSettingsDirty =
     mcp.value.cimdEnabled !== pristineMcp.cimdEnabled ||
     mcp.value.dcrEnabled !== pristineMcp.dcrEnabled ||
     mcp.value.cimdAllowedHosts.join() !== pristineMcp.cimdAllowedHosts.join() ||
-    mcp.value.allowedResources.join() !== pristineMcp.allowedResources.join()
+    mcp.value.allowedResources.join() !== pristineMcp.allowedResources.join() ||
+    mcp.value.requirePushedAuthorizationRequests !==
+      pristineMcp.requirePushedAuthorizationRequests
   const mcpOwnersDirty = ownersChanged(
     pristineMcp.owners,
     mcp.value.owners,
@@ -288,6 +356,7 @@ export default function PageRealmSettingsFeature() {
     (generalDirty ? 1 : 0) +
     (loginDirty ? 1 : 0) +
     (tokensDirty ? 1 : 0) +
+    (rulesDirty ? 1 : 0) +
     (mcpDirty ? 1 : 0) +
     (policyDirty ? 1 : 0)
 
@@ -297,6 +366,7 @@ export default function PageRealmSettingsFeature() {
     general.reset()
     login.reset()
     tokensDraft.reset()
+    rules.reset()
     mcp.reset()
     policy.reset()
   }
@@ -327,9 +397,9 @@ export default function PageRealmSettingsFeature() {
         }
       )
 
-    if (!loginDirty && !tokensDirty && !mcpSettingsDirty && mcpOwnersDirty) saveOwners()
+    if (!loginDirty && !tokensDirty && !rulesDirty && !mcpSettingsDirty && mcpOwnersDirty) saveOwners()
 
-    if (loginDirty || tokensDirty || mcpSettingsDirty) {
+    if (loginDirty || tokensDirty || rulesDirty || mcpSettingsDirty) {
       updateSettings({
         path: { name: realm_name },
         body: {
@@ -342,6 +412,8 @@ export default function PageRealmSettingsFeature() {
                 passkey_enabled: login.value.passkey,
                 magic_link_enabled: login.value.magicLink,
                 magic_link_ttl: login.value.magicLinkTtl,
+                account_chooser_enabled: login.value.accountChooser,
+                account_chooser_show_email: login.value.accountChooserShowEmail,
                 login_aliases: login.value.loginAliases,
               }
             : {}),
@@ -353,12 +425,15 @@ export default function PageRealmSettingsFeature() {
                 temporary_token_lifetime: tokensDraft.value.temporaryTokenLifetime,
               }
             : {}),
+          ...certificateRulesBody(rules.value, pristineRules),
           ...(mcpSettingsDirty
             ? {
                 cimd_enabled: mcp.value.cimdEnabled,
                 dcr_enabled: mcp.value.dcrEnabled,
                 cimd_allowed_hosts: mcp.value.cimdAllowedHosts,
                 allowed_resources: mcp.value.allowedResources,
+                require_pushed_authorization_requests:
+                  mcp.value.requirePushedAuthorizationRequests,
               }
             : {}),
         },
@@ -411,6 +486,67 @@ export default function PageRealmSettingsFeature() {
     }
   }
 
+  const handleRotateKey = () => {
+    rotateSigningKey(
+      { realm },
+      {
+        onSuccess: () => toast.success(t('settings.toast.key_rotated')),
+        onError: (error: Error) =>
+          toast.error(apiErrorMessage(error, t('settings.toast.key_rotate_failed'))),
+      }
+    )
+  }
+
+  const handleRevokeKey = (kid: string) => {
+    revokeSigningKey(
+      { realm, kid },
+      {
+        onSuccess: () => toast.success(t('settings.toast.key_revoked')),
+        onError: (error: Error) =>
+          toast.error(apiErrorMessage(error, t('settings.toast.key_revoke_failed'))),
+      }
+    )
+  }
+
+  const handleCreateAnchor = (draft: TrustAnchorDraft, onSaved: () => void) => {
+    createTrustAnchor(
+      { realm, body: createTrustAnchorBody(draft) },
+      {
+        onSuccess: () => {
+          toast.success(t('settings.toast.anchor_created'))
+          onSaved()
+        },
+        onError: (error: Error) =>
+          toast.error(apiErrorMessage(error, t('settings.toast.anchor_create_failed'))),
+      }
+    )
+  }
+
+  const handleUpdateAnchor = (id: string, draft: TrustAnchorDraft, onSaved: () => void) => {
+    updateTrustAnchor(
+      { realm, id, body: updateTrustAnchorBody(draft) },
+      {
+        onSuccess: () => {
+          toast.success(t('settings.toast.anchor_updated'))
+          onSaved()
+        },
+        onError: (error: Error) =>
+          toast.error(apiErrorMessage(error, t('settings.toast.anchor_update_failed'))),
+      }
+    )
+  }
+
+  const handleDeleteAnchor = (id: string) => {
+    deleteTrustAnchor(
+      { realm, id },
+      {
+        onSuccess: () => toast.success(t('settings.toast.anchor_deleted')),
+        onError: (error: Error) =>
+          toast.error(apiErrorMessage(error, t('settings.toast.anchor_delete_failed'))),
+      }
+    )
+  }
+
   return (
     <PageRealmSettings
       realm={realmData}
@@ -438,6 +574,31 @@ export default function PageRealmSettingsFeature() {
       isSearchingMaintenanceRoles={rolePicker.loading}
       whitelistedUserIds={whitelistedUserIds}
       whitelistedRoleIds={whitelistedRoleIds}
+      signingKeys={{
+        keys: signingKeysData?.data ?? [],
+        isLoading: signingKeysLoading,
+        isError: signingKeysError,
+        isRotating: rotatingSigningKey,
+        isRevoking: revokingSigningKey,
+        onRotate: handleRotateKey,
+        onRevoke: handleRevokeKey,
+      }}
+      certificates={{
+        certificateHandling: certificateHandling(discovery, discoveryFailed),
+        onRetryCertificateHandling: () => void askDiscoveryAgain(),
+        rules: rules.value,
+        anchors: {
+          items: trustAnchorsData?.data ?? [],
+          isLoading: trustAnchorsLoading,
+          isError: trustAnchorsError,
+          isSaving: creatingTrustAnchor || updatingTrustAnchor,
+          isDeleting: deletingTrustAnchor,
+          onCreate: handleCreateAnchor,
+          onUpdate: handleUpdateAnchor,
+          onDelete: handleDeleteAnchor,
+        },
+        onRulesChange: rules.patch,
+      }}
       dirtyCount={dirtyCount}
       canSave={canSave}
       onDisplayNameChange={(v) => general.patch({ displayName: v })}

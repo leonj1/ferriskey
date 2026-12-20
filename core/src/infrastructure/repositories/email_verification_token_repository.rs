@@ -43,6 +43,7 @@ impl From<EvtModel> for EmailVerificationToken {
             user_id: model.user_id,
             realm_id: model.realm_id,
             token_hash: model.token_hash,
+            email: model.email,
             created_at,
             expires_at,
             used_at,
@@ -61,6 +62,7 @@ impl EmailVerificationTokenRepository for PostgresEmailVerificationTokenReposito
             user_id: Set(input.user_id),
             realm_id: Set(input.realm_id),
             token_hash: Set(input.token_hash),
+            email: Set(input.email),
             expires_at: Set(input.expires_at.fixed_offset()),
             created_at: Set(Utc::now().fixed_offset()),
             used_at: Set(None),
@@ -139,6 +141,25 @@ impl EmailVerificationTokenRepository for PostgresEmailVerificationTokenReposito
             .await
             .map_err(|e| {
                 error!("Failed to delete email verification tokens: {}", e);
+                CoreError::InternalServerError
+            })?;
+
+        Ok(result.rows_affected)
+    }
+
+    async fn delete_expired(&self, before: DateTime<Utc>, limit: u64) -> Result<u64, CoreError> {
+        let oldest = sea_orm::sea_query::Query::select()
+            .column(EvtColumn::Id)
+            .from(EvtEntity)
+            .and_where(EvtColumn::ExpiresAt.lt(before.fixed_offset()))
+            .limit(limit)
+            .to_owned();
+        let result = EvtEntity::delete_many()
+            .filter(EvtColumn::Id.in_subquery(oldest))
+            .exec(&self.db)
+            .await
+            .map_err(|e| {
+                error!("Failed to delete expired email verification tokens: {}", e);
                 CoreError::InternalServerError
             })?;
 

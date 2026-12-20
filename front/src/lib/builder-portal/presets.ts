@@ -61,6 +61,7 @@ function signInCard(): BuilderNode[] {
             node('submit_button', { content: 'Continue' }),
             node('forgot_password_link'),
             node('register_link'),
+            node('identity_providers'),
           ],
         }),
       ],
@@ -83,6 +84,7 @@ function registerCard(): BuilderNode[] {
         node('card-content', {
           props: { gap: '12px' },
           children: [
+            node('form_error_banner'),
             node('first_name_input'),
             node('last_name_input'),
             node('email_input'),
@@ -417,6 +419,27 @@ function consentCard(): BuilderNode[] {
   ]
 }
 
+function accountChooserCard(): BuilderNode[] {
+  return [
+    node('card', {
+      props: { maxWidth: '440px', align: 'center' },
+      children: [
+        node('card-header', {
+          props: { textAlign: 'center', gap: '6px' },
+          children: [
+            node('heading', { content: 'Choose an account' }),
+            node('text', { content: 'Pick the account you want to continue with.' }),
+          ],
+        }),
+        node('card-content', {
+          props: { gap: '16px' },
+          children: [node('account_list')],
+        }),
+      ],
+    }),
+  ]
+}
+
 function emailVerifiedCard(): BuilderNode[] {
   return [
     node('card', {
@@ -428,10 +451,12 @@ function emailVerifiedCard(): BuilderNode[] {
             node('heading', { content: 'Email verified' }),
             node('text', {
               content:
-                'Your email address has been confirmed. You can now sign in to your account.',
+                'Your email address has been confirmed. You can close this page and return to the application to sign in.',
             }),
           ],
         }),
+        // Shown only when the page knows the client to sign in to (`hideSignInLink` in the
+        // renderer); the link in a verification email carries none, so usually it is hidden.
         node('card-content', {
           props: { gap: '12px' },
           children: [
@@ -531,7 +556,7 @@ export const PORTAL_PRESETS: PortalPreset[] = [
   {
     id: 'sign-in-card',
     label: 'Sign-in card',
-    description: 'Card with email + password + submit. Best for the Login page.',
+    description: 'Card with email + password + submit + identity providers. Best for the Login page.',
     factory: signInCard,
   },
   {
@@ -621,6 +646,13 @@ export const PORTAL_PRESETS: PortalPreset[] = [
     description:
       'Card with the requested scopes + allow / deny buttons. For the Consent page.',
     factory: consentCard,
+  },
+  {
+    id: 'account-chooser-card',
+    label: 'Account chooser card',
+    description:
+      'Card with the remembered accounts + a "use another account" row. For the Account chooser page.',
+    factory: accountChooserCard,
   },
   {
     id: 'passwordless-card',

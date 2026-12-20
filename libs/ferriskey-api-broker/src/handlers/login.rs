@@ -1,18 +1,25 @@
 use axum::{
     extract::{Path, Query, State},
-    http::{StatusCode, header::LOCATION},
+    http::{
+        StatusCode,
+        header::{LOCATION, SET_COOKIE},
+    },
     response::IntoResponse,
 };
 
+use axum_cookie::CookieManager;
+use uuid::Uuid;
+
 use ferriskey_core::domain::abyss::identity_provider::broker::{BrokerLoginInput, BrokerService};
 
-use ferriskey_api_core::url::FullUrl;
+use ferriskey_api_core::url::RequestOrigin;
 use ferriskey_api_core::{
     api_entities::api_error::{ApiError, ApiErrorResponse},
     app_state::AppState,
 };
 
 use super::super::validators::BrokerLoginRequest;
+use crate::browser_binding;
 
 /// Initiates SSO login via an external identity provider
 ///
@@ -39,14 +46,20 @@ use super::super::validators::BrokerLoginRequest;
 pub async fn broker_login(
     Path((realm_name, alias)): Path<(String, String)>,
     State(state): State<AppState>,
-    FullUrl(_, base_url): FullUrl,
+    RequestOrigin(base_url): RequestOrigin,
+    cookie: CookieManager,
     Query(params): Query<BrokerLoginRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let base_url = format!("{base_url}{}", state.args.server.root_path);
+    let cookie_session_id = cookie
+        .get("FERRISKEY_SESSION")
+        .and_then(|cookie| Uuid::parse_str(cookie.value()).ok());
+    let is_secure = base_url.starts_with("https://");
+    let root_path = &state.args.server.root_path;
+    let base_url = format!("{base_url}{root_path}");
     let result = state
         .service
         .initiate_login(BrokerLoginInput {
-            realm_name,
+            realm_name: realm_name.clone(),
             alias,
             client_id: params.client_id,
             redirect_uri: params.redirect_uri,
@@ -54,12 +67,19 @@ pub async fn broker_login(
             scope: params.scope,
             state: params.state,
             nonce: params.nonce,
-            auth_session_id: params.session_id,
             code_challenge: params.code_challenge,
             code_challenge_method: params.code_challenge_method,
+            cookie_session_id,
             base_url,
         })
         .await?;
 
-    Ok((StatusCode::FOUND, [(LOCATION, result.authorization_url)]))
+    let binding =
+        browser_binding::set(result.broker_session_id, root_path, &realm_name, is_secure)?;
+
+    Ok((
+        StatusCode::FOUND,
+        [(SET_COOKIE, binding)],
+        [(LOCATION, result.authorization_url)],
+    ))
 }

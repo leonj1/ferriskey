@@ -43,6 +43,16 @@ pub trait UserSessionManagementService: Send + Sync {
         request: PageRequest<SessionFilter, SessionSortField>,
     ) -> impl Future<Output = Result<Page<UserSession>, CoreError>> + Send;
 
+    /// The live sessions of the caller other than `keep_session_id`, every
+    /// one of them its own, for a sweep that revokes them one by one through
+    /// `revoke_session`.
+    fn list_other_sessions(
+        &self,
+        identity: Identity,
+        realm_name: String,
+        keep_session_id: Uuid,
+    ) -> impl Future<Output = Result<Vec<UserSession>, CoreError>> + Send;
+
     /// Revoke a session by hard-deleting its row. Returns the session as it was
     /// just before deletion so callers can emit an audit event for it — the row
     /// is gone afterwards and cannot be read back.
@@ -130,4 +140,38 @@ pub trait UserSessionRepository: Send + Sync {
         &self,
         session: &Scoped<UserSession>,
     ) -> impl Future<Output = Result<(), SessionError>> + Send;
+
+    fn attach_device(
+        &self,
+        session: &Scoped<UserSession>,
+        device_session_id: Uuid,
+    ) -> impl Future<Output = Result<(), SessionError>> + Send;
+
+    fn detach_device(
+        &self,
+        session: &Scoped<UserSession>,
+    ) -> impl Future<Output = Result<(), SessionError>> + Send;
+
+    fn rotate_sso_token_hash(
+        &self,
+        session: &Scoped<UserSession>,
+        expected_sso_token_hash: &str,
+        expected_device_session_id: Uuid,
+        new_sso_token_hash: &str,
+    ) -> impl Future<Output = Result<(), SessionError>> + Send;
+
+    fn detach_from_device(
+        &self,
+        session: &Scoped<UserSession>,
+        expected_device_session_id: Uuid,
+    ) -> impl Future<Output = Result<(), SessionError>> + Send;
+
+    #[allow(clippy::needless_lifetimes)]
+    fn find_resumable_by_device<'a>(
+        &self,
+        device_session_id: Uuid,
+        realm_id: Uuid,
+        active_sso_token_hash: Option<&'a str>,
+        limit: u64,
+    ) -> impl Future<Output = Result<Vec<UserSession>, SessionError>> + Send;
 }

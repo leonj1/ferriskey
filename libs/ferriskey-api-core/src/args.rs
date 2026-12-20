@@ -1,10 +1,47 @@
 #![allow(deprecated)]
 
-use std::{fmt::Display, num::NonZeroUsize, path::PathBuf};
+use std::{fmt::Display, net::IpAddr, num::NonZeroUsize, path::PathBuf, time::Duration};
 
+use axum::http::HeaderName;
 use clap::{Parser, Subcommand, ValueEnum};
-use ferriskey_core::domain::common::{DatabaseConfig, FerriskeyConfig, PasswordHashingCost};
+use ferriskey_core::domain::common::{
+    DatabaseConfig, FerriskeyConfig, PasswordHashingCost, RefreshTokenCommit, RefreshTokenFormat,
+};
 use url::Url;
+
+use crate::client_certificate::TrustedNetwork;
+
+#[derive(Debug, Clone, Copy, ValueEnum, Default, PartialEq, Eq)]
+pub enum RefreshTokenFormatArg {
+    #[default]
+    Jwt,
+    Opaque,
+}
+
+impl From<RefreshTokenFormatArg> for RefreshTokenFormat {
+    fn from(value: RefreshTokenFormatArg) -> Self {
+        match value {
+            RefreshTokenFormatArg::Jwt => RefreshTokenFormat::Jwt,
+            RefreshTokenFormatArg::Opaque => RefreshTokenFormat::Opaque,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum, Default, PartialEq, Eq)]
+pub enum RefreshTokenCommitArg {
+    #[default]
+    Durable,
+    Async,
+}
+
+impl From<RefreshTokenCommitArg> for RefreshTokenCommit {
+    fn from(value: RefreshTokenCommitArg) -> Self {
+        match value {
+            RefreshTokenCommitArg::Durable => RefreshTokenCommit::Durable,
+            RefreshTokenCommitArg::Async => RefreshTokenCommit::Async,
+        }
+    }
+}
 
 #[derive(Debug, Clone, ValueEnum, Default)]
 #[deprecated]
@@ -104,12 +141,35 @@ pub struct Args {
     )]
     pub client_metadata_allow_private_endpoints: bool,
     #[arg(
+        long,
+        env = "REVOCATION_ALLOW_PRIVATE_ENDPOINTS",
+        default_value_t = false,
+        long_help = "Allow the CRL and OCSP sources of a trust anchor to resolve to loopback or private addresses. Turn it on when the certificate authority publishes revocation on an internal network. Leave it off when realm administrators are not trusted with the network FerrisKey runs in: they choose these addresses. Link-local addresses stay refused regardless."
+    )]
+    pub revocation_allow_private_endpoints: bool,
+    #[arg(
         long = "config-cache-ttl-seconds",
         env = "CONFIG_CACHE_TTL_SECONDS",
         default_value_t = 5,
         long_help = "How long an instance keeps a realm, its settings and a client in memory before reading them again (seconds). Writes made through the API invalidate the entry immediately on the instance that handled them; other instances see them after this delay. It also bounds how long the client credentials grant keeps using a service account's state, roles and groups: a change to them, on any instance, reaches new tokens only after this delay. 0 disables the cache."
     )]
     pub config_cache_ttl_seconds: u64,
+    #[arg(
+        long = "refresh-token-format",
+        env = "REFRESH_TOKEN_FORMAT",
+        value_enum,
+        default_value_t = RefreshTokenFormatArg::Jwt,
+        long_help = "Format of newly issued refresh tokens: `jwt` (RS256 JWT) or `opaque` (`fkr_` + 32 random bytes, only its SHA-256 is stored). Both formats are accepted from this version on. Enable `opaque` only once every replica runs a version that accepts it, and do not roll back below that version while opaque tokens are live: an older binary refuses them and their holders must sign in again."
+    )]
+    pub refresh_token_format: RefreshTokenFormatArg,
+    #[arg(
+        long = "refresh-token-commit",
+        env = "REFRESH_TOKEN_COMMIT",
+        value_enum,
+        default_value_t = RefreshTokenCommitArg::Durable,
+        long_help = "Whether issuing and rotating a refresh token waits for the database to write its commit to disk: `durable` (default) or `async`. `async` removes a disk flush from every refresh, which cuts its tail latency. Its cost: a database crash can lose the last rotations, so each token consumed by a lost rotation works once more and its successor no longer does. Revocations always wait for the disk. `async` opens up to DATABASE_MAX_CONNECTIONS more connections to the database."
+    )]
+    pub refresh_token_commit: RefreshTokenCommitArg,
     #[arg(
         long = "password-hash-memory-kib",
         env = "PASSWORD_HASH_MEMORY_KIB",
@@ -143,7 +203,7 @@ pub struct Args {
         env = "SECRETS_ENCRYPTION_KEYS",
         hide_env_values = true,
         default_value = "",
-        long_help = "Keys that seal the secrets kept in the database (realm signing keys, TOTP seeds, SMTP passwords), written id:base64 and separated by commas. Each key is 32 random bytes in base64. The first key seals, every key opens, so a key is rotated by putting the new one first. Secrets already stored in clear are sealed at the next start. Leave it empty to keep them in clear."
+        long_help = "Keys that seal the secrets kept in the database (realm signing keys, TOTP seeds, SMTP passwords, client secrets, identity provider secrets, LDAP bind passwords, webhook secrets), written id:base64 and separated by commas. Each key is 32 random bytes in base64. The first key seals, every key opens, so a key is rotated by putting the new one first. Secrets already stored in clear are sealed at the next start. Leave it empty to keep them in clear."
     )]
     pub secrets_encryption_keys: String,
     #[arg(
@@ -169,7 +229,10 @@ impl Default for Args {
             server: ServerArgs::default(),
             webhook_allow_private_endpoints: false,
             client_metadata_allow_private_endpoints: false,
+            revocation_allow_private_endpoints: false,
             config_cache_ttl_seconds: 5,
+            refresh_token_format: RefreshTokenFormatArg::Jwt,
+            refresh_token_commit: RefreshTokenCommitArg::Durable,
             password_hash_memory_kib: 7168,
             password_hash_iterations: 5,
             password_hash_parallelism: 1,
@@ -222,6 +285,11 @@ impl Default for AdminArgs {
         }
     }
 }
+
+pub const DEFAULT_DATABASE_MAX_CONNECTIONS: u32 = 20;
+pub const DEFAULT_DATABASE_MIN_CONNECTIONS: u32 = 2;
+pub const DEFAULT_DATABASE_STATEMENT_TIMEOUT_SECONDS: u64 = 30;
+pub const DEFAULT_SERVER_REQUEST_TIMEOUT_SECONDS: u64 = 60;
 
 #[derive(clap::Args, Debug, Clone)]
 pub struct DatabaseArgs {
@@ -276,19 +344,41 @@ pub struct DatabaseArgs {
     #[arg(
         long = "database-max-connections",
         env = "DATABASE_MAX_CONNECTIONS",
-        default_value_t = 100,
         name = "DATABASE_MAX_CONNECTIONS",
-        long_help = "Maximum connections one instance opens to the database. The total across instances must stay under the server's max_connections. Each connection costs the database a few MiB, so a smaller pool is lighter on the database."
+        long_help = "Maximum connections one instance opens to the database. Defaults to 20, or to the minimum when that is higher. The total across instances must stay under the server's max_connections. Each connection costs the database a few MiB, so a smaller pool is lighter on the database."
     )]
-    pub max_connections: u32,
+    pub max_connections: Option<u32>,
     #[arg(
         long = "database-min-connections",
         env = "DATABASE_MIN_CONNECTIONS",
-        default_value_t = 5,
+        default_value_t = DEFAULT_DATABASE_MIN_CONNECTIONS,
         name = "DATABASE_MIN_CONNECTIONS",
         long_help = "Connections one instance keeps open when idle. Must not exceed the maximum."
     )]
     pub min_connections: u32,
+    #[arg(
+        long = "database-statement-timeout-seconds",
+        env = "DATABASE_STATEMENT_TIMEOUT_SECONDS",
+        default_value_t = DEFAULT_DATABASE_STATEMENT_TIMEOUT_SECONDS,
+        name = "DATABASE_STATEMENT_TIMEOUT_SECONDS",
+        long_help = "How long the database may run one statement before cancelling it (seconds), so a slow query or a held lock does not keep a pooled connection. A request answered 503 keeps its connection until its running statement ends, at most this long after that statement began. Keep it below SERVER_REQUEST_TIMEOUT_SECONDS. 0 leaves statements unbounded, whatever the role or database default."
+    )]
+    pub statement_timeout_seconds: u64,
+}
+
+impl DatabaseArgs {
+    pub fn resolved_max_connections(&self) -> u32 {
+        self.max_connections
+            .unwrap_or_else(|| DEFAULT_DATABASE_MAX_CONNECTIONS.max(self.min_connections))
+    }
+
+    pub fn statement_timeout(&self) -> Option<Duration> {
+        bounded(self.statement_timeout_seconds)
+    }
+}
+
+fn bounded(seconds: u64) -> Option<Duration> {
+    (seconds > 0).then(|| Duration::from_secs(seconds))
 }
 
 impl Default for DatabaseArgs {
@@ -300,8 +390,9 @@ impl Default for DatabaseArgs {
             port: 5432,
             user: "postgres".to_string(),
             schema: "public".to_string(),
-            max_connections: 100,
-            min_connections: 5,
+            max_connections: None,
+            min_connections: DEFAULT_DATABASE_MIN_CONNECTIONS,
+            statement_timeout_seconds: DEFAULT_DATABASE_STATEMENT_TIMEOUT_SECONDS,
         }
     }
 }
@@ -325,8 +416,9 @@ impl From<Url> for DatabaseArgs {
             port: value.port().unwrap_or(5432),
             user: value.username().to_string(),
             schema,
-            max_connections: 100,
-            min_connections: 5,
+            max_connections: None,
+            min_connections: DEFAULT_DATABASE_MIN_CONNECTIONS,
+            statement_timeout_seconds: DEFAULT_DATABASE_STATEMENT_TIMEOUT_SECONDS,
         }
     }
 }
@@ -401,7 +493,7 @@ pub struct ServerArgs {
         long = "server-public-url",
         env = "SERVER_PUBLIC_URL",
         name = "SERVER_PUBLIC_URL",
-        long_help = "The origin browsers and service providers reach this deployment at, as scheme://host[:port]. Leave unset to derive it from each request's Host header, which is the historical behaviour. Setting it is required for SAML: an entity id is signed into every assertion, so it must not change when a request arrives through a different hostname."
+        long_help = "The origin browsers and service providers reach this deployment at, as scheme://host[:port]. Leave unset to derive it from each request's Host header, which is the historical behaviour. When set, the OIDC issuer, the discovery documents and the audience expected from client assertions use it, whatever Host and X-Forwarded-Proto a request carries. Setting it is required for SAML: an entity id is signed into every assertion, so it must not change when a request arrives through a different hostname."
     )]
     pub public_url: Option<String>,
     #[arg(
@@ -419,8 +511,55 @@ pub struct ServerArgs {
         long_help = "The most client_credentials token requests served at once. Past it, requests get 503 with a Retry-After header instead of queuing behind the ones in flight. Must be at least 1. Defaults to 32 per CPU the process may use."
     )]
     pub token_max_in_flight: Option<NonZeroUsize>,
+    #[arg(
+        long = "server-request-timeout-seconds",
+        env = "SERVER_REQUEST_TIMEOUT_SECONDS",
+        name = "SERVER_REQUEST_TIMEOUT_SECONDS",
+        default_value_t = DEFAULT_SERVER_REQUEST_TIMEOUT_SECONDS,
+        long_help = "How long one request may take before the server gives up on it and answers 503 (seconds). 0 leaves requests unbounded."
+    )]
+    pub request_timeout_seconds: u64,
     #[command(flatten)]
     pub tls: Option<ServerTlsArgs>,
+    #[command(flatten)]
+    pub client_certificate: Option<ClientCertificateArgs>,
+    #[arg(
+        long = "server-mtls-public-url",
+        env = "SERVER_MTLS_PUBLIC_URL",
+        name = "SERVER_MTLS_PUBLIC_URL",
+        long_help = "The origin clients reach to present a certificate, as https://host[:port]: a certificate is only presented over TLS. It is published as mtls_endpoint_aliases (RFC 8705), so that only this host asks for a certificate and browsers on the public host are never prompted. Requires SERVER_PUBLIC_URL, and either SERVER_CLIENT_CERT_HEADER or SERVER_TLS_CLIENT_AUTH."
+    )]
+    pub mtls_public_url: Option<String>,
+    #[arg(
+        long = "server-tls-client-auth",
+        env = "SERVER_TLS_CLIENT_AUTH",
+        name = "SERVER_TLS_CLIENT_AUTH",
+        value_enum,
+        default_value_t = TlsClientAuth::None,
+        long_help = "Whether this server asks for a client certificate when it terminates TLS itself: `none` never asks, `request` asks and still accepts a connection without one, `required` refuses the handshake without one. Any certificate is accepted at the handshake once the client proves it holds the key; whether it is trusted is decided per realm, from its trust anchors or from the keys registered on the client. Setting it turns client certificate handling on. Without SERVER_MTLS_PORT the setting applies to SERVER_PORT, the only port: `required` then also refuses health probes and browsers, which present no certificate. Requires SERVER_TLS_CERT."
+    )]
+    pub tls_client_auth: TlsClientAuth,
+    #[arg(
+        long = "server-mtls-port",
+        env = "SERVER_MTLS_PORT",
+        name = "SERVER_MTLS_PORT",
+        long_help = "A second port that asks for the client certificate, so that SERVER_PORT never does and browsers are never prompted. Publish it with SERVER_MTLS_PUBLIC_URL. Requires SERVER_TLS_CLIENT_AUTH."
+    )]
+    pub mtls_port: Option<u16>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum TlsClientAuth {
+    #[default]
+    None,
+    Request,
+    Required,
+}
+
+impl TlsClientAuth {
+    pub fn asks_for_a_certificate(self) -> bool {
+        self != Self::None
+    }
 }
 
 impl Default for ServerArgs {
@@ -433,8 +572,54 @@ impl Default for ServerArgs {
             public_url: None,
             trust_forwarded_for: false,
             token_max_in_flight: None,
+            request_timeout_seconds: DEFAULT_SERVER_REQUEST_TIMEOUT_SECONDS,
             tls: None,
+            client_certificate: None,
+            mtls_public_url: None,
+            tls_client_auth: TlsClientAuth::None,
+            mtls_port: None,
         }
+    }
+}
+
+impl ServerArgs {
+    pub fn request_timeout(&self) -> Option<Duration> {
+        bounded(self.request_timeout_seconds)
+    }
+
+    pub fn client_certificates_enabled(&self) -> bool {
+        self.client_certificate.is_some() || self.tls_client_auth.asks_for_a_certificate()
+    }
+}
+
+#[derive(clap::Args, Debug, Clone)]
+#[group(requires_all = ["SERVER_CLIENT_CERT_HEADER", "SERVER_CLIENT_CERT_TRUSTED_PROXIES"])]
+pub struct ClientCertificateArgs {
+    #[arg(
+        long = "server-client-cert-header",
+        env = "SERVER_CLIENT_CERT_HEADER",
+        name = "SERVER_CLIENT_CERT_HEADER",
+        long_help = "The request header in which the TLS-terminating proxy forwards the client certificate, as an RFC 9440 byte sequence (Client-Cert) or as percent-encoded PEM (nginx $ssl_client_escaped_cert). Setting it turns client certificate handling on. The proxy must overwrite this header on every request it forwards: a value sent by a client would otherwise be taken for a certificate the proxy saw.",
+        required = false
+    )]
+    pub header: HeaderName,
+    #[arg(
+        long = "server-client-cert-trusted-proxies",
+        env = "SERVER_CLIENT_CERT_TRUSTED_PROXIES",
+        name = "SERVER_CLIENT_CERT_TRUSTED_PROXIES",
+        num_args = 1..,
+        value_delimiter = ',',
+        long_help = "The proxies allowed to set SERVER_CLIENT_CERT_HEADER, comma-separated, each an IP address or a CIDR network. The header is read only when the TCP peer is one of them and ignored from anyone else.",
+        required = false
+    )]
+    pub trusted_proxies: Vec<TrustedNetwork>,
+}
+
+impl ClientCertificateArgs {
+    pub fn trusts(&self, peer: IpAddr) -> bool {
+        self.trusted_proxies
+            .iter()
+            .any(|network| network.contains(peer))
     }
 }
 
@@ -511,6 +696,9 @@ fn parse_root_path(value: &str) -> Result<String, String> {
 
 impl From<Args> for FerriskeyConfig {
     fn from(value: Args) -> Self {
+        let max_connections = value.db.resolved_max_connections();
+        let statement_timeout = value.db.statement_timeout();
+
         FerriskeyConfig {
             database: DatabaseConfig {
                 host: value.db.host,
@@ -519,13 +707,17 @@ impl From<Args> for FerriskeyConfig {
                 port: value.db.port,
                 username: value.db.user,
                 schema: value.db.schema,
-                max_connections: value.db.max_connections,
+                max_connections,
                 min_connections: value.db.min_connections,
+                statement_timeout,
             },
             webapp_url: value.webapp_url,
             webhook_allow_private_endpoints: value.webhook_allow_private_endpoints,
             client_metadata_allow_private_endpoints: value.client_metadata_allow_private_endpoints,
+            revocation_allow_private_endpoints: value.revocation_allow_private_endpoints,
             config_cache_ttl_seconds: value.config_cache_ttl_seconds,
+            refresh_token_format: value.refresh_token_format.into(),
+            refresh_token_commit: value.refresh_token_commit.into(),
             password_hashing: PasswordHashingCost {
                 memory_kib: value.password_hash_memory_kib,
                 iterations: value.password_hash_iterations,
@@ -539,6 +731,234 @@ impl From<Args> for FerriskeyConfig {
 #[cfg(test)]
 mod test {
     use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct DatabaseOnly {
+        #[command(flatten)]
+        db: DatabaseArgs,
+    }
+
+    #[derive(Parser)]
+    struct ServerOnly {
+        #[command(flatten)]
+        server: ServerArgs,
+    }
+
+    mod client_certificate {
+        use super::*;
+        use clap::{CommandFactory, FromArgMatches};
+
+        fn parse<const N: usize>(arguments: [&'static str; N]) -> Result<ServerArgs, clap::Error> {
+            let command = ServerOnly::command().mut_args(|argument| argument.env(None::<&str>));
+            let matches = command.try_get_matches_from(arguments)?;
+
+            ServerOnly::from_arg_matches(&matches).map(|parsed| parsed.server)
+        }
+
+        #[test]
+        fn certificate_handling_is_off_by_default() {
+            let server = parse(["ferriskey"]).expect("parse");
+
+            assert!(server.client_certificate.is_none());
+            assert!(!server.client_certificates_enabled());
+            assert!(!ServerArgs::default().client_certificates_enabled());
+        }
+
+        #[test]
+        fn tls_client_auth_turns_it_on_without_a_proxy() {
+            for (value, expected) in [
+                ("request", TlsClientAuth::Request),
+                ("required", TlsClientAuth::Required),
+            ] {
+                let server =
+                    parse(["ferriskey", "--server-tls-client-auth", value]).expect("parse");
+
+                assert_eq!(server.tls_client_auth, expected);
+                assert!(server.client_certificate.is_none());
+                assert!(server.client_certificates_enabled());
+            }
+
+            let off = parse(["ferriskey", "--server-tls-client-auth", "none"]).expect("parse");
+            assert_eq!(off.tls_client_auth, TlsClientAuth::None);
+            assert!(!off.client_certificates_enabled());
+            assert_eq!(
+                parse(["ferriskey"]).expect("parse").tls_client_auth,
+                TlsClientAuth::None
+            );
+            assert!(parse(["ferriskey", "--server-tls-client-auth", "optional"]).is_err());
+        }
+
+        #[test]
+        fn the_mtls_port_is_read() {
+            let server = parse(["ferriskey", "--server-mtls-port", "8443"]).expect("parse");
+
+            assert_eq!(server.mtls_port, Some(8443));
+            assert_eq!(parse(["ferriskey"]).expect("parse").mtls_port, None);
+        }
+
+        #[test]
+        fn the_header_and_its_proxies_turn_it_on() {
+            let server = parse([
+                "ferriskey",
+                "--server-client-cert-header",
+                "Client-Cert",
+                "--server-client-cert-trusted-proxies",
+                "10.0.0.0/8,192.168.1.7",
+            ])
+            .expect("parse");
+            let settings = server.client_certificate.as_ref().expect("settings");
+
+            assert!(server.client_certificates_enabled());
+            assert_eq!(settings.header.as_str(), "client-cert");
+            assert_eq!(settings.trusted_proxies.len(), 2);
+            assert!(settings.trusts("10.9.9.9".parse().expect("address")));
+            assert!(settings.trusts("192.168.1.7".parse().expect("address")));
+            assert!(!settings.trusts("192.168.1.8".parse().expect("address")));
+        }
+
+        #[test]
+        fn spec_2127_3_the_header_without_its_proxies_is_refused() {
+            assert!(parse(["ferriskey", "--server-client-cert-header", "Client-Cert"]).is_err());
+            assert!(
+                parse([
+                    "ferriskey",
+                    "--server-client-cert-trusted-proxies",
+                    "10.0.0.0/8"
+                ])
+                .is_err()
+            );
+        }
+
+        #[test]
+        fn an_unusable_header_name_or_proxy_is_refused() {
+            assert!(
+                parse([
+                    "ferriskey",
+                    "--server-client-cert-header",
+                    "client cert",
+                    "--server-client-cert-trusted-proxies",
+                    "10.0.0.0/8",
+                ])
+                .is_err()
+            );
+            assert!(
+                parse([
+                    "ferriskey",
+                    "--server-client-cert-header",
+                    "Client-Cert",
+                    "--server-client-cert-trusted-proxies",
+                    "proxy.internal",
+                ])
+                .is_err()
+            );
+        }
+    }
+
+    mod database_pool {
+        use super::*;
+        use clap::{CommandFactory, FromArgMatches};
+
+        fn parse<const N: usize>(arguments: [&'static str; N]) -> DatabaseArgs {
+            let command = DatabaseOnly::command().mut_args(|argument| argument.env(None::<&str>));
+            let matches = command.try_get_matches_from(arguments).unwrap();
+
+            DatabaseOnly::from_arg_matches(&matches).unwrap().db
+        }
+
+        #[test]
+        fn a_replica_opens_a_small_pool_by_default() {
+            let parsed = parse(["ferriskey"]);
+
+            assert_eq!(parsed.resolved_max_connections(), 20);
+            assert_eq!(parsed.min_connections, 2);
+        }
+
+        #[test]
+        fn every_way_to_build_the_args_agrees_on_the_pool() {
+            let url = Url::parse("postgres://u:p@db:5432/ferriskey").unwrap();
+
+            for db in [DatabaseArgs::default(), DatabaseArgs::from(url)] {
+                assert_eq!(
+                    db.resolved_max_connections(),
+                    DEFAULT_DATABASE_MAX_CONNECTIONS
+                );
+                assert_eq!(db.min_connections, DEFAULT_DATABASE_MIN_CONNECTIONS);
+            }
+        }
+
+        #[test]
+        fn spec_2028_statements_are_bounded_by_default() {
+            let url = Url::parse("postgres://u:p@db:5432/ferriskey").unwrap();
+
+            for db in [
+                parse(["ferriskey"]),
+                DatabaseArgs::default(),
+                DatabaseArgs::from(url),
+            ] {
+                assert_eq!(db.statement_timeout(), Some(Duration::from_secs(30)));
+            }
+        }
+
+        #[test]
+        fn spec_2028_3_a_zero_statement_timeout_leaves_statements_unbounded() {
+            let parsed = parse(["ferriskey", "--database-statement-timeout-seconds", "0"]);
+
+            assert_eq!(parsed.statement_timeout(), None);
+        }
+
+        #[test]
+        fn spec_2028_the_request_budget_defaults_above_the_statement_budget() {
+            let server = ServerArgs::default();
+
+            assert_eq!(server.request_timeout(), Some(Duration::from_secs(60)));
+            assert!(server.request_timeout() > DatabaseArgs::default().statement_timeout());
+            assert_eq!(
+                ServerArgs {
+                    request_timeout_seconds: 0,
+                    ..ServerArgs::default()
+                }
+                .request_timeout(),
+                None
+            );
+        }
+
+        #[test]
+        fn the_pool_size_stays_configurable() {
+            let parsed = parse([
+                "ferriskey",
+                "--database-max-connections",
+                "7",
+                "--database-min-connections",
+                "1",
+            ]);
+
+            assert_eq!(
+                (parsed.resolved_max_connections(), parsed.min_connections),
+                (7, 1)
+            );
+        }
+
+        #[test]
+        fn a_minimum_above_the_default_maximum_raises_the_maximum_with_it() {
+            let parsed = parse(["ferriskey", "--database-min-connections", "30"]);
+
+            assert_eq!(parsed.resolved_max_connections(), 30);
+        }
+
+        #[test]
+        fn an_explicit_maximum_below_the_minimum_is_left_for_the_startup_check() {
+            let parsed = parse([
+                "ferriskey",
+                "--database-max-connections",
+                "5",
+                "--database-min-connections",
+                "30",
+            ]);
+
+            assert_eq!(parsed.resolved_max_connections(), 5);
+        }
+    }
 
     mod parse_root_path {
         use super::*;

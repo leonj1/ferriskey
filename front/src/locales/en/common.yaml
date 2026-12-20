@@ -5,6 +5,7 @@ language:
   names:
     en: English
     zh-CN: 简体中文
+    fr: Français
 
 relative_time:
   just_now: just now
@@ -49,6 +50,9 @@ shell:
   navigation: Navigation
   open_navigation: Open navigation
   close_navigation: Close navigation
+  page_load_failed:
+    title: This page could not be loaded
+    hint: A new version may have been deployed. Reload to try again.
   sidebar:
     # {{version}} is the release string, never a number. Keep the "v" prefix if the language uses one.
     version: 'v{{version}}'
@@ -498,3 +502,9 @@ toast:
     attribute_map_failed: Could not map the attribute
     attribute_removed: Attribute mapping removed
     attribute_remove_failed: Could not remove the attribute mapping
+
+portal_input:
+  show_password: Show password
+
+toaster:
+  label: Notifications

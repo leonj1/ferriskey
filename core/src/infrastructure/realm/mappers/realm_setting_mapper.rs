@@ -1,4 +1,5 @@
 use chrono::{DateTime, TimeZone, Utc};
+use ferriskey_domain::authentication::assurance::AcrLoaMap;
 
 use crate::{
     domain::common::locale::{Locale, SupportedLocales},
@@ -77,6 +78,16 @@ impl From<Model> for RealmSetting {
             dcr_enabled: value.dcr_enabled,
             cimd_allowed_hosts: value.cimd_allowed_hosts,
             allowed_resources: value.allowed_resources,
+            account_chooser_enabled: value.account_chooser_enabled,
+            account_chooser_show_email: value.account_chooser_show_email,
+            require_pushed_authorization_requests: value.require_pushed_authorization_requests,
+            require_client_certificate_authentication: value
+                .require_client_certificate_authentication,
+            require_certificate_bound_access_tokens: value.require_certificate_bound_access_tokens,
+            acr_loa_map: serde_json::from_value(value.acr_loa_map).unwrap_or_else(|e| {
+                tracing::warn!(error = %e, "Ignoring an unreadable acr_loa_map");
+                AcrLoaMap::default()
+            }),
         }
     }
 }
@@ -127,7 +138,45 @@ mod tests {
             dcr_enabled: false,
             cimd_allowed_hosts: vec![],
             allowed_resources: vec![],
+            account_chooser_enabled: false,
+            account_chooser_show_email: false,
+            require_pushed_authorization_requests: false,
+            require_client_certificate_authentication: false,
+            require_certificate_bound_access_tokens: false,
+            acr_loa_map: serde_json::json!({}),
         }
+    }
+
+    #[test]
+    fn maps_the_certificate_rules() {
+        let mut model = base_model();
+        model.require_client_certificate_authentication = true;
+
+        let setting = RealmSetting::from(model);
+
+        assert!(setting.require_client_certificate_authentication);
+        assert!(!setting.require_certificate_bound_access_tokens);
+
+        let mut model = base_model();
+        model.require_certificate_bound_access_tokens = true;
+
+        let setting = RealmSetting::from(model);
+
+        assert!(!setting.require_client_certificate_authentication);
+        assert!(setting.require_certificate_bound_access_tokens);
+    }
+
+    #[test]
+    fn maps_the_account_chooser_settings() {
+        let mut model = base_model();
+        model.account_chooser_enabled = true;
+        model.account_chooser_show_email = true;
+
+        let setting = RealmSetting::from(model);
+
+        assert!(setting.account_chooser_enabled);
+        assert!(setting.account_chooser_show_email);
+        assert!(!RealmSetting::from(base_model()).account_chooser_enabled);
     }
 
     #[test]

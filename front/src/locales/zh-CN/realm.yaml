@@ -23,9 +23,11 @@ settings:
     general: 常规
     login: 登录
     tokens: 令牌
+    certificates: 证书
     mcp: MCP
     password_policy: 密码策略
     maintenance: 维护
+    keys: 密钥
   save:
     title_other: '{{count}} 项未保存的更改'
     description: 应用更改前请先检查该域的配置。
@@ -37,6 +39,16 @@ settings:
     policy_updated: 密码策略更新成功
     policy_failed: 更新密码策略失败
     owners_failed: 更新资源所有者失败
+    key_rotated: 签名密钥已轮换。
+    key_rotate_failed: 轮换签名密钥失败
+    key_revoked: 签名密钥已撤销。
+    key_revoke_failed: 撤销签名密钥失败
+    anchor_created: 信任锚已添加。
+    anchor_create_failed: 添加信任锚失败
+    anchor_updated: 信任锚已更新。
+    anchor_update_failed: 更新信任锚失败
+    anchor_deleted: 信任锚已删除。
+    anchor_delete_failed: 删除信任锚失败
 
 general:
   identity:
@@ -99,6 +111,15 @@ login:
     magic_link:
       label: 魔法链接
       description: 允许用户通过电子邮件收到的魔法链接登录。
+  account_chooser:
+    title: 账户选择器
+    description: 登录页如何处理已在此浏览器上登录过账户的用户。
+    enabled:
+      label: 提供账户选择器
+      description: 已在此浏览器上登录过一个或多个账户的用户可以直接选择其中一个，无需再次输入凭据。
+    show_email:
+      label: 显示已遮蔽的电子邮件地址
+      description: 选择器会在每个账户旁显示遮蔽后的电子邮件地址。仅当仅凭名称无法区分账户时才开启。
   magic_link_ttl:
     label: 魔法链接 TTL
     description: 魔法链接保持有效的时长，以分钟为单位。
@@ -143,6 +164,13 @@ mcp:
       aria: '{{entry}} 的所有者'
   add: 添加
   remove: 移除 {{entry}}
+  authorization:
+    title: 授权请求
+    description: 此域的客户端如何发送授权请求。
+  par:
+    # PAR is the RFC 9126 endpoint name, kept as-is.
+    label: 要求推送授权请求
+    description: 拒绝未先推送到 PAR 端点的授权请求（RFC 9126）。对此域的所有客户端生效，无论客户端自身如何设置。
 
 policy:
   title: 密码策略
@@ -202,6 +230,134 @@ maintenance:
     search_placeholder: 搜索角色…
     empty_hint: 没有可用的角色。
     exhausted_hint: 此域中的每个角色都已被允许。
+
+keys:
+  title: 签名密钥
+  description: 此域用于签名令牌和 SAML 文档的密钥。轮换后的密钥在到期前仍会被发布，因此它已签发的令牌可继续通过验证。
+  error:
+    title: 加载签名密钥失败
+    description: 控制台无法读取此域的签名密钥。
+  empty:
+    title: 没有签名密钥
+    hint: 此域尚无签名密钥。
+  table:
+    kid: 密钥 ID
+    algorithm: 算法
+    status: 状态
+    created_at: 创建时间
+    retire_at: 到期时间
+    revoked_at: 撤销时间
+    actions: 操作
+    none: '-'
+    copy_kid: '复制密钥 ID {{kid}}'
+  status:
+    active:
+      label: 活跃
+      description: 为此域新签发的令牌签名。
+    passive:
+      label: 待退役
+      description: 已被轮换，但仍会被发布，因此它签发的令牌在到期前可继续通过验证。
+    retired:
+      label: 已退役
+      description: 不再被发布；它签发的令牌无法再通过验证。
+    revoked:
+      label: 已撤销
+      description: 立即撤回；它签发的令牌将被拒绝。
+  dialog:
+    cancel: 取消
+  rotate:
+    button: 轮换密钥
+    confirm_title: 轮换签名密钥？
+    confirm_description: 新密钥将成为活跃密钥，并为之后签发的所有令牌签名。上一个密钥在到期前仍会被发布，因此它已签发的令牌可继续通过验证。
+    confirm_action: 轮换
+  revoke:
+    button: 撤销
+    confirm_title: 撤销此签名密钥？
+    confirm_description_active: 这是当前活跃的密钥。撤销后将安装新的活跃密钥，被撤销密钥签发的令牌会立即失效。
+    confirm_description_passive: 此密钥签发的令牌会立即失效，即使它仍在被发布。
+    consequence_tokens: 此密钥签发的所有令牌将立即被拒绝。
+    consequence_irreversible: 已撤销的密钥无法恢复。
+    confirm_action: 撤销密钥
+
+certificates:
+  disabled:
+    title: 此服务器未启用客户端证书
+    description: 由代理转发证书时，请使用 SERVER_CLIENT_CERT_HEADER 启动服务器；由服务器自行终止 TLS 时，请使用 SERVER_TLS_CLIENT_AUTH。在此之前，此标签页中的选项保持禁用。
+  checking:
+    title: 正在检查此服务器是否读取客户端证书…
+  unavailable:
+    title: 无法检查此服务器是否读取客户端证书
+    description: 读取服务器元数据的请求失败。在请求成功之前，此标签页中的选项保持禁用。
+    retry: 重新检查
+  rules:
+    title: 证书规则
+    description: 适用于此领域所有机密客户端的规则。公开客户端不受影响。违反规则的客户端无法获得令牌。创建客户端时，以及更新涉及规则所针对的设置时，也会被拒绝。其他更新（例如修改名称）仍会保存。
+    require_certificate_authentication:
+      label: 要求证书认证
+      description: 此领域的每个机密客户端都必须使用客户端证书进行认证。
+    require_bound_access_tokens:
+      label: 要求证书绑定的访问令牌
+      description: 此领域的每个机密客户端都必须获得绑定到其证书的访问令牌。
+  anchors:
+    title: 信任锚
+    description: 此领域信任其签发客户端证书的证书颁发机构。
+    add: 添加信任锚
+  error:
+    title: 加载信任锚失败
+    description: 控制台无法读取此领域的信任锚。
+  empty:
+    title: 没有信任锚
+    hint: 添加证书颁发机构，以接受其签发的客户端证书。
+  table:
+    name: 名称
+    subject: 主体
+    expires: 到期时间
+    revocation: 吊销
+    actions: 操作
+    none: '-'
+  expiry:
+    expiring: 即将到期
+    expired: 已到期
+  revocation:
+    crl: CRL
+    ocsp: OCSP
+    both: CRL 和 OCSP
+    none: 无
+  edit:
+    button: 编辑
+  delete:
+    button: 删除
+    confirm_title: 删除此信任锚？
+    confirm_description: 客户端将无法再使用此信任锚签发的证书进行认证。
+    consequence_refused: 此信任锚签发的所有证书会立即被拒绝。
+    consequence_irreversible: 此操作无法撤销。
+    confirm_action: 删除信任锚
+  dialog:
+    create_title: 添加信任锚
+    edit_title: 编辑信任锚
+    description: 证书颁发机构的名称和吊销来源。
+    cancel: 取消
+    create_action: 添加
+    edit_action: 保存
+    name:
+      label: 名称
+      placeholder: 示例内部 CA
+    certificate_pem:
+      label: 证书（PEM）
+      description: 颁发机构的证书，PEM 格式。
+    crl_url:
+      label: CRL 地址
+      description: 吊销列表的 http 或 https 地址。
+    ocsp_url:
+      label: OCSP 地址
+      description: OCSP 响应服务的 http 或 https 地址。
+    accept_unknown_revocation_status:
+      label: 接受未知的吊销状态
+      description: 接受无法读取吊销状态的证书。这样不够安全：已吊销的证书可能被接受。
+    issues:
+      required: 此字段为必填项。
+      not_a_certificate: 请输入 PEM 格式的证书。
+      not_a_url: 请输入 http 或 https 地址。
 
 validation:
   cimd_host_invalid: '请输入纯主机名，不含协议和路径'

@@ -67,6 +67,9 @@ page_type:
   consent:
     label: 同意
     description: 请求用户批准客户端申请的可选作用域。
+  account_chooser:
+    label: 选择账户
+    description: 列出此浏览器中记住的账户，供用户选择要继续使用的账户。
 
 # The width and the Tailwind breakpoint are technical facts the administrator matches against their
 # own CSS — the numbers and the sm/md/xl identifiers stay verbatim.
@@ -352,6 +355,13 @@ builder:
         title: 标题
         subtitle: 副标题
         body: 正文
+    palette:
+      title: 调色板
+      description: 为系统处于深色模式的访客提供的颜色。未启用深色调色板时，页面保持浅色。
+      dark_enabled: 深色调色板
+      editing: 正在编辑
+      light: 浅色
+      dark: 深色
     page:
       title: 页面
       description: 小部件背后的最外层表面，以及全局反馈颜色和间距。

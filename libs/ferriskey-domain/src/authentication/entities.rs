@@ -1,3 +1,4 @@
+use crate::certificate::Confirmation;
 use std::fmt::Display;
 use std::str::FromStr;
 
@@ -96,6 +97,9 @@ pub struct TokenIntrospectionResponse {
 
     #[serde(skip_serializing_if = "Option::is_none")]
     pub token_type: Option<String>,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cnf: Option<Confirmation>,
 
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exp: Option<i64>,
@@ -296,12 +300,23 @@ pub struct AuthInput {
     pub prompt_consent: bool,
     pub issuer: Option<String>,
     pub resource: Option<String>,
+    pub max_age: Option<i64>,
+    /// Whether the parameters come from a pushed authorization request
+    /// (RFC 9126) rather than from the query string.
+    pub pushed: bool,
+    /// The `acr` values the client asked for, space-separated in its order
+    /// of preference.
+    pub acr_values: Option<String>,
+    /// The `acr` was requested as an essential claim: refuse the request
+    /// when the realm knows none of the values.
+    pub acr_essential: bool,
 }
 
 pub struct ExchangeTokenInput {
     pub realm_name: String,
     pub client_id: String,
-    pub client_secret: Option<String>,
+    pub client_credential: crate::authentication::client_credential::ClientCredential,
+    pub client_certificate: Option<crate::certificate::ClientCertificate>,
     pub code: Option<String>,
     pub username: Option<String>,
     pub password: Option<String>,

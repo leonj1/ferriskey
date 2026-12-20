@@ -1,7 +1,10 @@
+use crate::certificate::Confirmation;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+use crate::authentication::assurance::AuthenticationContext;
+use crate::authentication::client_credential::{ClientCredential, ClientProof};
 use crate::authentication::entities::{GrantType, JwtToken};
 use crate::client::entities::Client;
 use crate::realm::scope::RealmScope;
@@ -65,7 +68,7 @@ pub struct GrantTypeParams {
     pub client: Client,
     pub base_url: String,
     pub client_id: String,
-    pub client_secret: Option<String>,
+    pub client_proof: ClientProof,
     pub code: Option<String>,
     pub username: Option<String>,
     pub password: Option<String>,
@@ -74,6 +77,8 @@ pub struct GrantTypeParams {
     pub scope: Option<String>,
     pub code_verifier: Option<String>,
     pub resource: Option<String>,
+    pub confirmation: Option<Confirmation>,
+    pub presented_certificate: Option<Confirmation>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -88,7 +93,7 @@ pub struct AuthenticationResult {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RegisterUserInput {
     pub realm_name: String,
-    pub username: String,
+    pub username: Option<String>,
     pub password: String,
     pub email: String,
     pub first_name: Option<String>,
@@ -103,6 +108,41 @@ pub struct RegisterUserUrlContext {
     pub verification_base_url: String,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub struct RegistrationSsoCookie {
+    pub secret: String,
+    pub max_age_secs: Option<i64>,
+}
+
+impl std::fmt::Debug for RegistrationSsoCookie {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RegistrationSsoCookie")
+            .field("max_age_secs", &self.max_age_secs)
+            .finish_non_exhaustive()
+    }
+}
+
+/// An SSO session just opened for a login, with the secret for the browser's
+/// `FERRISKEY_SSO` cookie. Only its hash is stored.
+#[derive(Clone, PartialEq, Eq)]
+pub struct OpenedSsoSession {
+    pub session_id: Uuid,
+    pub cookie: String,
+    /// `None` for a cookie that dies with the browser.
+    pub max_age_secs: Option<i64>,
+}
+
+/// The cookie is a bearer secret: keep it out of logs.
+impl std::fmt::Debug for OpenedSsoSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenedSsoSession")
+            .field("session_id", &self.session_id)
+            .field("cookie", &"<redacted>")
+            .field("max_age_secs", &self.max_age_secs)
+            .finish()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(tag = "status", content = "data", rename_all = "snake_case")]
 pub enum RegisterUserOutput {
@@ -111,6 +151,8 @@ pub enum RegisterUserOutput {
     /// Registration completed inside an OIDC flow - redirect to the original client
     Redirect {
         url: String,
+        #[serde(skip)]
+        sso_cookie: Option<RegistrationSsoCookie>,
     },
     PendingAction {
         message: String,
@@ -124,6 +166,7 @@ pub struct GenerateTokensForUserInput {
     pub base_url: String,
     pub client_id: Option<Uuid>,
     pub scope: Option<String>,
+    pub confirmation: Option<Confirmation>,
 }
 
 impl CreateAuthSessionRequest {
@@ -188,9 +231,6 @@ pub struct GenerateTokenInput {
     pub refresh_token_lifetime: i64,
     pub id_token_lifetime: i64,
     pub nonce: Option<String>,
-    /// When `Some`, use this JTI for the refresh token claims and skip persisting the
-    /// refresh token row (the caller has already committed it via `rotate()`).
-    pub refresh_jti_override: Option<Uuid>,
     /// The `user_sessions` row this token pair is issued against, emitted as the
     /// `sid` claim. `None` for flows that establish no SSO session, such as
     /// `client_credentials`.
@@ -198,7 +238,10 @@ pub struct GenerateTokenInput {
     /// When the user last authenticated interactively, as a Unix timestamp:
     /// the ID token's `auth_time`, which OIDC `max_age` relies on.
     pub auth_time: Option<i64>,
+    /// The `acr` and `amr` claims; `None` when the session recorded no factor.
+    pub authentication: Option<AuthenticationContext>,
     pub resource: Option<String>,
+    pub confirmation: Option<Confirmation>,
 }
 
 /// Request received by the application layer for a client-scope evaluation. The application
@@ -261,7 +304,8 @@ pub struct EvaluateClientScopesResult {
 pub struct IntrospectTokenInput {
     pub realm_name: String,
     pub client_id: String,
-    pub client_secret: String,
+    pub client_credential: ClientCredential,
+    pub client_certificate: Option<crate::certificate::ClientCertificate>,
     pub token: String,
     pub token_type_hint: Option<String>,
 }
@@ -269,7 +313,8 @@ pub struct IntrospectTokenInput {
 pub struct RevokeTokenInput {
     pub realm_name: String,
     pub client_id: String,
-    pub client_secret: Option<String>,
+    pub client_credential: ClientCredential,
+    pub client_certificate: Option<crate::certificate::ClientCertificate>,
     pub token: String,
     pub token_type_hint: Option<String>,
 }
@@ -286,6 +331,7 @@ pub struct EndSessionInput {
 
 pub struct EndSessionOutput {
     pub redirect_uri: Option<String>,
+    pub ended_session_id: Option<Uuid>,
 }
 
 #[derive(Debug, Deserialize, Serialize, ToSchema, PartialEq, Default)]

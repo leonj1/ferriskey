@@ -13,7 +13,6 @@ on:
       - client/**
       - core/**
       - libs/**
-      - operator/**
       - '!**.md'
   pull_request:
     paths:
@@ -25,7 +24,6 @@ on:
       - client/**
       - core/**
       - libs/**
-      - operator/**
       - '!**.md'
   workflow_dispatch:
 
@@ -51,7 +49,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 
       - name: set up rust toolchain
-        uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30
         with:
           components: clippy
           cache: false
@@ -81,6 +79,9 @@ jobs:
           POSTGRES_USER: ferriskey
           POSTGRES_PASSWORD: ferriskey
           POSTGRES_DB: ferriskey
+          # sh/rust-tests.sh runs one binary per core and a binary holds up to
+          # 55 connections, which overruns the default limit of 100.
+          POSTGRES_INITDB_ARGS: "-c max_connections=400"
         ports:
           - 5432:5432
         options: >-
@@ -103,7 +104,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 
       - name: set up rust toolchain
-        uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30
         with:
           cache: false
 
@@ -128,7 +129,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 
       - name: set up rust toolchain
-        uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30
         with:
           cache: false
 

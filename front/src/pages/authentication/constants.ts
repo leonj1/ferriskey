@@ -7,6 +7,8 @@ void preloadNamespaces(AUTH_NAMESPACE).catch(() => undefined)
 
 export const BRAND_NAME = 'FerrisKey'
 
+export const DEFAULT_AUTHENTICATOR_LABEL = 'Authenticator'
+
 export const PORTAL_PAGE_TYPE = {
   LOGIN: 'login',
   REGISTER: 'register',
@@ -20,6 +22,7 @@ export const PORTAL_PAGE_TYPE = {
   EMAIL_VERIFIED: 'email_verified',
   DEVICE_VERIFY: 'device_verify',
   CONSENT: 'consent',
+  ACCOUNT_CHOOSER: 'account_chooser',
 } as const satisfies Record<string, Schemas.PortalPageType>
 
 export const DEVICE_ACTION = {

@@ -1,11 +1,21 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use chrono::Utc;
+
 use ferriskey_compass::recorder::FlowRecorder;
+use ferriskey_domain::client::certificate_rules::{CertificateRules, CertificateUse};
 use ferriskey_migrate::{entities::MigrationReport, error::MigrationError};
 use sea_orm::DatabaseConnection;
 
-use crate::domain::authentication::client_authentication::{ClientGrant, authenticate_client};
+use crate::domain::authentication::client_authentication::{
+    ClientCredential, ClientGrant, ClientPresentation, authenticate_client, token_binding,
+};
+use crate::domain::authentication::entities::AuthInput;
+use crate::domain::authentication::pushed_authorization::entities::{
+    AuthorizationParameters, PushAuthorizationRequestInput, PushedAuthorizationResponse,
+};
+use crate::domain::certificate::ClientCertificate;
 use crate::domain::client::entities::Client;
 use crate::domain::jwt::entities::{Jwt, JwtClaim};
 use crate::domain::realm::entities::{RealmId, RealmScope};
@@ -14,7 +24,9 @@ use crate::domain::user::entities::User;
 use crate::{
     application::migrate::{build_runner, context::MigrationContext},
     domain::{
-        abyss::{BrokerServiceImpl, IdentityProviderServiceImpl},
+        abyss::{
+            BrokerServiceImpl, IdentityProviderMapperServiceImpl, IdentityProviderServiceImpl,
+        },
         aegis::services::{
             ClientScopeServiceImpl, ProtocolMapperServiceImpl, ScopeMappingServiceImpl,
         },
@@ -40,6 +52,7 @@ use crate::{
                 GenerateTokensForUserInput, Identity,
             },
         },
+        certificate::trust_anchor_services::TrustAnchorServiceImpl,
         client::{
             entities::GetClientInput,
             ports::{ClientRepository, ClientService},
@@ -70,6 +83,7 @@ use crate::{
         realm::{
             resource_owner_services::ResourceOwnerServiceImpl,
             services::{MailServiceImpl, RealmServiceImpl},
+            signing_key_services::SigningKeyServiceImpl,
         },
         role::services::RoleServiceImpl,
         saml::services::SamlServiceImpl,
@@ -99,6 +113,7 @@ use crate::{
             protocol_mapper_postgres_repository::PostgresProtocolMapperRepository,
             scope_mapping_postgres_repository::PostgresScopeMappingRepository,
         },
+        certificate::PostgresTrustAnchorRepository,
         client::repositories::{
             client_postgres_repository::PostgresClientRepository,
             post_logout_redirect_uri_postgres_repository::PostgresPostLogoutRedirectUriRepository,
@@ -116,8 +131,10 @@ use crate::{
         health::repositories::PostgresHealthCheckRepository,
         identity_provider::{
             PostgresBrokerAuthSessionRepository, PostgresIdentityProviderLinkRepository,
-            PostgresIdentityProviderRepository, ReqwestOAuthClient,
+            PostgresIdentityProviderMapperRepository, PostgresIdentityProviderRepository,
+            ReqwestOAuthClient,
         },
+        login_mail::PostgresLoginMailOutbox,
         organization::{
             group_attribute_repository::PostgresGroupAttributeRepository,
             group_member_repository::PostgresGroupMemberRepository,
@@ -172,11 +189,20 @@ use crate::infrastructure::aegis::cache::{
 };
 use crate::infrastructure::client::cache::CachedClientRepository;
 use crate::infrastructure::realm::cache::CachedRealmRepository;
+use crate::infrastructure::token_state::{
+    CachedAccessTokenRepository, CachedGroupTokenRepository, CachedOrganizationAttributeRepository,
+    CachedOrganizationMemberRepository, CachedOrganizationRepository,
+    CachedUserAttributeRepository, CachedUserRepository, CachedUserRoleRepository,
+    CachedUserSessionRepository, InvalidatingClientRepository, InvalidatingGroupMemberRepository,
+    InvalidatingGroupRepository, InvalidatingGroupRoleRepository,
+    InvalidatingOrganizationMemberRoleRepository, InvalidatingRealmRepository,
+    InvalidatingRoleRepository, InvalidatingUserRequiredActionRepository,
+};
 
-type RealmRepo = CachedRealmRepository<PostgresRealmRepository>;
-type ClientRepo = CachedClientRepository<PostgresClientRepository>;
-type UserRepo = PostgresUserRepository;
-type UserRoleRepo = PostgresUserRoleRepository;
+type RealmRepo = InvalidatingRealmRepository<CachedRealmRepository<PostgresRealmRepository>>;
+type ClientRepo = InvalidatingClientRepository<CachedClientRepository<PostgresClientRepository>>;
+type UserRepo = CachedUserRepository<PostgresUserRepository>;
+type UserRoleRepo = CachedUserRoleRepository<PostgresUserRoleRepository>;
 type SecurityEventRepo = PostgresSecurityEventRepository;
 type CredentialRepo = PostgresCredentialRepository;
 type WebhookRepo = PostgresWebhookRepository;
@@ -242,12 +268,13 @@ type ApplicationTokenExchangePolicyService = TokenExchangePolicyServiceImpl<
     UserRoleRepo,
     TokenExchangePolicyRepo,
 >;
-type RoleRepo = PostgresRoleRepository;
+type RoleRepo = InvalidatingRoleRepository<PostgresRoleRepository>;
 type HealthCheckRepo = PostgresHealthCheckRepository;
 type RecoveryCodeRepo = RandBytesRecoveryCodeRepository<10, PasswordHasherRepository>;
 type AuthSessionRepo = PostgresAuthSessionRepository;
 type HasherRepo = PasswordHasherRepository;
-type UserRequiredActionRepo = PostgresUserRequiredActionRepository;
+type UserRequiredActionRepo =
+    InvalidatingUserRequiredActionRepository<PostgresUserRequiredActionRepository>;
 type OtpEnrollmentRepo = PostgresOtpEnrollmentRepository;
 type ElevationRepo = PostgresElevationRepository;
 type PasskeyRegistrationRepo = PostgresPasskeyRegistrationRepository;
@@ -257,15 +284,22 @@ type ApplicationOtherSessionsRevocation =
         RefreshTokenRepo,
         UserSessionRepo,
     >;
-type UserAttributeRepo = PostgresUserAttributeRepository;
+type UserAttributeRepo = CachedUserAttributeRepository<PostgresUserAttributeRepository>;
 type KeystoreRepo = PostgresKeyStoreRepository;
+type RealmArchiveRepo =
+    crate::infrastructure::realm_transfer::postgres_archive::PostgresRealmArchiveRepository;
 type RefreshTokenRepo = PostgresRefreshTokenRepository;
-type AccessTokenRepo = PostgresAccessTokenRepository;
+type AccessTokenRepo = CachedAccessTokenRepository<PostgresAccessTokenRepository>;
 type IdentityProviderRepo = PostgresIdentityProviderRepository;
 type FederationRepo = FederationRepositoryImpl;
 type BrokerAuthSessionRepo = PostgresBrokerAuthSessionRepository;
 type IdentityProviderLinkRepo = PostgresIdentityProviderLinkRepository;
 type OAuthClientImpl = ReqwestOAuthClient;
+type IdentityProviderMapperRepo =
+    crate::infrastructure::token_state::InvalidatingIdentityProviderMapperRepository<
+        PostgresIdentityProviderMapperRepository,
+    >;
+type TrustAnchorRepo = PostgresTrustAnchorRepository;
 type ClientScopeRepo = CachedClientScopeRepository<PostgresClientScopeRepository>;
 type ProtocolMapperRepo = CachedProtocolMapperRepository<PostgresProtocolMapperRepository>;
 type ScopeMappingRepo = CachedScopeMappingRepository<PostgresScopeMappingRepository>;
@@ -283,20 +317,25 @@ type EmailTemplateRepo = PostgresEmailTemplateRepository;
 type MjmlRenderer = MjmlTemplateRenderer;
 type PortalThemeRepo = PostgresPortalThemeRepository;
 type PortalLayoutsRepo = PostgresPortalLayoutsRepository;
-type OrganizationRepo = PostgresOrganizationRepository;
-type OrganizationAttributeRepo = PostgresOrganizationAttributeRepository;
-type OrganizationMemberRepo = PostgresOrganizationMemberRepository;
-type OrganizationMemberRoleRepo = PostgresOrganizationMemberRoleRepository;
-type GroupRepo = PostgresGroupRepository;
-type GroupMemberRepo = PostgresGroupMemberRepository;
-type GroupRoleRepo = PostgresGroupRoleRepository;
+type OrganizationRepo = CachedOrganizationRepository<PostgresOrganizationRepository>;
+type OrganizationAttributeRepo =
+    CachedOrganizationAttributeRepository<PostgresOrganizationAttributeRepository>;
+type OrganizationMemberRepo =
+    CachedOrganizationMemberRepository<PostgresOrganizationMemberRepository>;
+type OrganizationMemberRoleRepo =
+    InvalidatingOrganizationMemberRoleRepository<PostgresOrganizationMemberRoleRepository>;
+type GroupRepo = InvalidatingGroupRepository<PostgresGroupRepository>;
+type GroupMemberRepo = InvalidatingGroupMemberRepository<PostgresGroupMemberRepository>;
+type GroupRoleRepo = InvalidatingGroupRoleRepository<PostgresGroupRoleRepository>;
 type GroupAttributeRepo = PostgresGroupAttributeRepository;
-type GroupTokenRepo = PostgresGroupTokenRepository;
+type GroupTokenRepo = CachedGroupTokenRepository<PostgresGroupTokenRepository>;
 type EmailVerificationTokenRepo = PostgresEmailVerificationTokenRepository;
-type UserSessionRepo = crate::infrastructure::backchannel_logout::NotifyingUserSessionRepository<
-    PostgresUserSessionRepository,
-    crate::infrastructure::backchannel_logout::PostgresSessionParticipantRepository,
-    crate::infrastructure::backchannel_logout::BackchannelLogoutDispatcher,
+type UserSessionRepo = CachedUserSessionRepository<
+    crate::infrastructure::backchannel_logout::NotifyingUserSessionRepository<
+        PostgresUserSessionRepository,
+        crate::infrastructure::backchannel_logout::PostgresSessionParticipantRepository,
+        crate::infrastructure::backchannel_logout::BackchannelLogoutDispatcher,
+    >,
 >;
 
 type PolicyImpl =
@@ -340,15 +379,12 @@ type ApplicationTridentService = TridentServiceImpl<
     HasherRepo,
     UserRequiredActionRepo,
     MagicLinkRepo,
-    UserRepo,
+    PostgresUserRepository,
     RealmRepo,
-    EmailPortImpl,
-    SmtpConfigRepo,
+    PostgresLoginMailOutbox,
     PasswordResetTokenRepo,
     SecurityEventRepo,
     WebhookRepo,
-    EmailTemplateRepo,
-    MjmlRenderer,
     PasswordPolicyRepo,
     OtpEnrollmentRepo,
     UserRoleRepo,
@@ -357,6 +393,18 @@ type ApplicationTridentService = TridentServiceImpl<
     ElevationRepo,
     ApplicationAuthService,
 >;
+
+type ApplicationAccountChooserService =
+    crate::domain::device_session::services::AccountChooserServiceImpl<
+        DeviceSessionRepo,
+        UserSessionRepo,
+        UserRepo,
+        RealmRepo,
+        crate::application::account_chooser::SessionResumptionAdapter,
+    >;
+
+type DeviceSessionRepo =
+    crate::infrastructure::repositories::device_session_repository::PostgresDeviceSessionRepository;
 
 type ApplicationSsoSession = crate::application::sso_session::SsoSessionAdapter<
     UserSessionRepo,
@@ -369,7 +417,7 @@ type ApplicationAccountSecurityService =
     crate::domain::account_security::services::AccountSecurityServiceImpl<
         CredentialRepo,
         HasherRepo,
-        UserRepo,
+        PostgresUserRepository,
         RealmRepo,
         PasswordPolicyRepo,
         OtpEnrollmentRepo,
@@ -378,6 +426,7 @@ type ApplicationAccountSecurityService =
         ApplicationOtherSessionsRevocation,
         UserRequiredActionRepo,
         PasskeyRegistrationRepo,
+        SecurityEventRepo,
     >;
 
 type MaintenanceWhitelistRepo = crate::infrastructure::maintenance::repositories::maintenance_whitelist_repository::PostgresMaintenanceWhitelistRepository;
@@ -406,6 +455,21 @@ type ApplicationMaintenanceService = MaintenanceServiceImpl<
     RealmMaintenanceWhitelistRepo,
 >;
 
+pub(crate) type ApplicationPushedAuthorizationService =
+    crate::domain::authentication::pushed_authorization::services::PushedAuthorizationServiceImpl<
+        crate::infrastructure::pushed_authorization::PostgresPushedAuthorizationRequestRepository,
+    >;
+
+pub(crate) type ApplicationClientAssertionVerifier =
+    crate::domain::authentication::client_assertion::services::ClientAssertionVerifierImpl<
+        crate::infrastructure::client_assertion::CachedClientJwksFetcher,
+        crate::infrastructure::client_assertion::PostgresClientAssertionReplayStore,
+        TrustAnchorRepo,
+        crate::infrastructure::certificate::webpki_validator::WebpkiTrustValidator<
+            crate::infrastructure::certificate::revocation::transport::ReqwestRevocationTransport,
+        >,
+    >;
+
 type ApplicationClientMetadataFetcher =
     crate::infrastructure::client_metadata::CachedClientMetadataFetcher<
         crate::infrastructure::client_metadata::ReqwestClientMetadataFetcher,
@@ -429,7 +493,7 @@ type ApplicationClientRegistrationService =
         ScopeMappingRepo,
     >;
 
-type ApplicationAuthService = AuthServiceImpl<
+pub(crate) type ApplicationAuthService = AuthServiceImpl<
     RealmRepo,
     ClientRepo,
     RedirectUriRepo,
@@ -460,6 +524,7 @@ type ApplicationAuthService = AuthServiceImpl<
     LoginActionTokenRepo,
     ConsentDecisionRepo,
     ApplicationClientMetadataResolver,
+    ApplicationClientAssertionVerifier,
 >;
 
 type LoginActionTokenRepo = PostgresLoginActionTokenRepository;
@@ -519,6 +584,23 @@ type ApplicationTokenExchangeService = TokenExchangeServiceImpl<
     ApplicationAuthService,
     RealmRepo,
     ResourceOwnerRepo,
+    ApplicationClientAssertionVerifier,
+>;
+
+type ApplicationBrokerService = BrokerServiceImpl<
+    RealmRepo,
+    IdentityProviderRepo,
+    BrokerAuthSessionRepo,
+    IdentityProviderLinkRepo,
+    ClientRepo,
+    RedirectUriRepo,
+    UserRepo,
+    AuthSessionRepo,
+    OAuthClientImpl,
+    ApplicationAuthService,
+    ApplicationSsoSession,
+    IdentityProviderMapperRepo,
+    SecurityEventRepo,
 >;
 
 #[derive(Clone, Debug)]
@@ -549,6 +631,25 @@ pub struct ApplicationService {
     >,
     pub(crate) resource_owner_service:
         ResourceOwnerServiceImpl<RealmRepo, ClientRepo, ResourceOwnerRepo, UserRepo, UserRoleRepo>,
+    pub(crate) signing_key_service: SigningKeyServiceImpl<
+        RealmRepo,
+        ClientRepo,
+        KeystoreRepo,
+        SecurityEventRepo,
+        UserRepo,
+        UserRoleRepo,
+    >,
+    pub(crate) realm_transfer_service:
+        crate::domain::realm_transfer::services::RealmTransferServiceImpl<
+            RealmRepo,
+            ClientRepo,
+            RoleRepo,
+            UserRepo,
+            UserRoleRepo,
+            SecurityEventRepo,
+            RealmArchiveRepo,
+            KeystoreRepo,
+        >,
     pub(crate) mail_service:
         MailServiceImpl<RealmRepo, UserRepo, ClientRepo, UserRoleRepo, SmtpConfigRepo>,
     pub(crate) role_service: RoleServiceImpl<
@@ -577,6 +678,8 @@ pub struct ApplicationService {
     pub(crate) auth_service: ApplicationAuthService,
     pub(crate) device_flow_service: ApplicationDeviceFlowService,
     pub(crate) token_exchange_service: ApplicationTokenExchangeService,
+    pub(crate) client_assertion_verifier: std::sync::Arc<ApplicationClientAssertionVerifier>,
+    pub(crate) pushed_authorization_service: ApplicationPushedAuthorizationService,
     pub(crate) core_service: CoreServiceImpl<
         RealmRepo,
         KeystoreRepo,
@@ -596,6 +699,17 @@ pub struct ApplicationService {
         IdentityProviderLinkRepo,
         SecurityEventRepo,
     >,
+    pub(crate) trust_anchor_service:
+        TrustAnchorServiceImpl<TrustAnchorRepo, PolicyImpl, RealmRepo, SecurityEventRepo>,
+    pub(crate) identity_provider_mapper_service: IdentityProviderMapperServiceImpl<
+        IdentityProviderMapperRepo,
+        IdentityProviderRepo,
+        PolicyImpl,
+        RealmRepo,
+        RoleRepo,
+        OrganizationRepo,
+        GroupRepo,
+    >,
     pub(crate) federation_service:
         crate::domain::abyss::federation::services::FederationServiceImpl<
             RealmRepo,
@@ -604,18 +718,7 @@ pub struct ApplicationService {
             UserRepo,
             CredentialRepo,
         >,
-    pub(crate) broker_service: BrokerServiceImpl<
-        RealmRepo,
-        IdentityProviderRepo,
-        BrokerAuthSessionRepo,
-        IdentityProviderLinkRepo,
-        ClientRepo,
-        RedirectUriRepo,
-        UserRepo,
-        AuthSessionRepo,
-        OAuthClientImpl,
-        ApplicationAuthService,
-    >,
+    pub(crate) broker_service: ApplicationBrokerService,
     pub(crate) client_scope_service: ClientScopeServiceImpl<
         RealmRepo,
         UserRepo,
@@ -700,9 +803,76 @@ pub struct ApplicationService {
     pub(crate) db: DatabaseConnection,
     pub email_verification_service: ApplicationEmailVerificationService,
     pub(crate) user_session_management_service: ApplicationUserSessionManagementService,
+    pub(crate) account_chooser_service: ApplicationAccountChooserService,
     /// Held directly so facade methods that are not backed by a single domain
     /// service (session revocation) can still write to the audit trail.
     pub(crate) security_event_repository: Arc<SecurityEventRepo>,
+}
+
+impl crate::domain::device_session::ports::AccountChooserService for ApplicationService {
+    async fn attach_session_to_device(
+        &self,
+        device_token: Option<&str>,
+        scope: &RealmScope,
+        user_session_id: uuid::Uuid,
+    ) -> Result<crate::domain::device_session::entities::DeviceAttachment, CoreError> {
+        self.account_chooser_service
+            .attach_session_to_device(device_token, scope, user_session_id)
+            .await
+    }
+
+    async fn device_session_id(
+        &self,
+        device_token: Option<&str>,
+        scope: &RealmScope,
+    ) -> Result<Option<uuid::Uuid>, CoreError> {
+        self.account_chooser_service
+            .device_session_id(device_token, scope)
+            .await
+    }
+
+    async fn list_entries(
+        &self,
+        device_token: Option<&str>,
+        scope: &RealmScope,
+        active_sso_token: Option<&str>,
+        requirements: crate::domain::device_session::entities::ResumeRequirements,
+        client_id: uuid::Uuid,
+    ) -> Result<Vec<crate::domain::device_session::entities::AccountEntry>, CoreError> {
+        self.account_chooser_service
+            .list_entries(
+                device_token,
+                scope,
+                active_sso_token,
+                requirements,
+                client_id,
+            )
+            .await
+    }
+
+    async fn select_entry(
+        &self,
+        device_token: Option<&str>,
+        scope: &RealmScope,
+        session_id: uuid::Uuid,
+        requirements: crate::domain::device_session::entities::ResumeRequirements,
+        client_id: uuid::Uuid,
+    ) -> Result<crate::domain::device_session::entities::SelectedAccount, CoreError> {
+        self.account_chooser_service
+            .select_entry(device_token, scope, session_id, requirements, client_id)
+            .await
+    }
+
+    async fn detach_entry(
+        &self,
+        device_token: Option<&str>,
+        scope: &RealmScope,
+        session_id: uuid::Uuid,
+    ) -> Result<(), CoreError> {
+        self.account_chooser_service
+            .detach_entry(device_token, scope, session_id)
+            .await
+    }
 }
 
 impl CoreService for ApplicationService {
@@ -842,24 +1012,17 @@ impl ApplicationService {
         .map_err(|_| DeviceFlowError::InvalidClient)?;
 
         let client = self
-            .client_service
-            .client_repository
-            .get_by_client_id(input.client_id, realm_scope.id())
+            .authenticate_client(
+                &realm_scope,
+                &input.client_id,
+                ClientPresentation {
+                    credential: &input.client_credential,
+                    certificate: input.client_certificate.as_ref(),
+                },
+                ClientGrant::DeviceCode,
+            )
             .await
-            .map_err(|_| DeviceFlowError::InvalidClient)?
-            .in_realm(&realm_scope)
-            .map_err(|_| DeviceFlowError::InvalidClient)?
-            .into_inner();
-
-        authenticate_client(
-            &client,
-            input.client_secret.as_deref(),
-            ClientGrant::DeviceCode,
-        )
-        .map_err(|error| match error {
-            CoreError::UnauthorizedClient(_) => DeviceFlowError::UnauthorizedClient,
-            _ => DeviceFlowError::InvalidClient,
-        })?;
+            .map_err(device_flow_client_error)?;
 
         let scope = self
             .auth_service
@@ -905,30 +1068,28 @@ impl ApplicationService {
         .map_err(|_| DeviceFlowError::InvalidClient)?;
 
         let client = self
-            .client_service
-            .client_repository
-            .get_by_client_id(input.client_id, realm_scope.id())
+            .authenticate_client(
+                &realm_scope,
+                &input.client_id,
+                ClientPresentation {
+                    credential: &input.client_credential,
+                    certificate: input.client_certificate.as_ref(),
+                },
+                ClientGrant::DeviceCode,
+            )
             .await
-            .map_err(|_| DeviceFlowError::InvalidClient)?
-            .in_realm(&realm_scope)
-            .map_err(|_| DeviceFlowError::InvalidClient)?
-            .into_inner();
-
-        authenticate_client(
-            &client,
-            input.client_secret.as_deref(),
-            ClientGrant::DeviceCode,
-        )
-        .map_err(|error| match error {
-            CoreError::UnauthorizedClient(_) => DeviceFlowError::UnauthorizedClient,
-            _ => DeviceFlowError::InvalidClient,
-        })?;
+            .map_err(device_flow_client_error)?;
+        CertificateRules::from(&realm_scope)
+            .check(CertificateUse::from(&client))
+            .map_err(|_| DeviceFlowError::UnauthorizedClient)?;
 
         self.device_flow_service
             .poll(PollDeviceTokenParams {
                 device_code,
                 client_id: client.id,
                 base_url: input.base_url,
+                confirmation: token_binding(&client, input.client_certificate.as_ref())
+                    .map_err(|_| DeviceFlowError::CertificateRequired)?,
             })
             .await
     }
@@ -942,7 +1103,8 @@ impl ApplicationService {
         &self,
         realm_name: String,
         client_id: String,
-        client_secret: Option<String>,
+        client_credential: ClientCredential,
+        client_certificate: Option<ClientCertificate>,
         input: TokenExchangeInput,
     ) -> Result<TokenExchangeOutput, TokenExchangeError> {
         // An unresolvable realm at the token endpoint is `invalid_client`.
@@ -954,9 +1116,133 @@ impl ApplicationService {
             .exchange(TokenExchangeParams {
                 realm,
                 client_id,
-                client_secret,
+                client_credential,
+                client_certificate,
                 input,
             })
+            .await
+    }
+
+    /// Authenticates the client `client_id` of `realm` with what it presented,
+    /// whatever its registered method, and checks it may use `grant`.
+    pub async fn authenticate_client(
+        &self,
+        realm: &RealmScope,
+        client_id: &str,
+        presented: ClientPresentation<'_>,
+        grant: ClientGrant,
+    ) -> Result<Client, CoreError> {
+        let client = self
+            .client_service
+            .client_repository
+            .get_by_client_id(client_id.to_string(), realm.id())
+            .await
+            .map_err(|_| CoreError::ClientAuthenticationFailed)?
+            .in_realm(realm)
+            .map_err(|_| CoreError::ClientAuthenticationFailed)?
+            .into_inner();
+
+        authenticate_client(
+            self.client_assertion_verifier.as_ref(),
+            &client,
+            presented,
+            grant,
+        )
+        .await?;
+
+        Ok(client)
+    }
+
+    /// PAR endpoint (RFC 9126 §2): authenticates the client like the token
+    /// endpoint, checks the parameters like `/auth`, then stores them.
+    pub async fn push_authorization_request(
+        &self,
+        input: PushAuthorizationRequestInput,
+    ) -> Result<PushedAuthorizationResponse, CoreError> {
+        let scope = RealmScope::resolve(
+            self.realm_service.realm_repository.as_ref(),
+            &input.realm_name,
+        )
+        .await
+        .map_err(|_| CoreError::ClientAuthenticationFailed)?;
+
+        let parameters = input.parameters;
+        self.auth_service
+            .resolve_metadata_client(
+                &scope,
+                &input.client_id,
+                &parameters.redirect_uri,
+                input.ip_address.as_deref(),
+            )
+            .await?;
+
+        let client = self
+            .authenticate_client(
+                &scope,
+                &input.client_id,
+                ClientPresentation {
+                    credential: &input.client_credential,
+                    certificate: input.client_certificate.as_ref(),
+                },
+                ClientGrant::PushedAuthorization,
+            )
+            .await?;
+
+        let auth_input = AuthInput {
+            client_id: client.client_id.clone(),
+            realm_name: input.realm_name,
+            redirect_uri: parameters.redirect_uri.clone(),
+            response_type: parameters.response_type.clone(),
+            scope: parameters.scope.clone(),
+            state: parameters.state.clone(),
+            nonce: parameters.nonce.clone(),
+            code_challenge: parameters.code_challenge.clone(),
+            code_challenge_method: parameters.code_challenge_method.clone(),
+            ip_address: input.ip_address,
+            user_agent: input.user_agent,
+            prompt_consent: false,
+            issuer: input.issuer,
+            resource: parameters.resource.clone(),
+            max_age: None,
+            acr_values: None,
+            acr_essential: false,
+            pushed: true,
+        };
+        self.auth_service
+            .resolve_scopes_for_client(client.id, parameters.scope.clone())
+            .await?;
+        self.auth_service
+            .validate_authorization_request(&scope, &auth_input)
+            .await?;
+
+        self.pushed_authorization_service
+            .push(scope.id(), client.id, parameters, Utc::now())
+            .await
+    }
+
+    /// Consumes the pushed request `client_id` sent to `/auth` as
+    /// `request_uri`.
+    pub async fn take_pushed_authorization_request(
+        &self,
+        realm_name: &str,
+        client_id: &str,
+        request_uri: &str,
+    ) -> Result<AuthorizationParameters, CoreError> {
+        let scope =
+            RealmScope::resolve(self.realm_service.realm_repository.as_ref(), realm_name).await?;
+
+        let client = self
+            .client_service
+            .client_repository
+            .get_by_client_id(client_id.to_string(), scope.id())
+            .await
+            .map_err(|_| CoreError::ClientNotFound)?
+            .in_realm(&scope)
+            .map_err(|_| CoreError::ClientNotFound)?
+            .into_inner();
+
+        self.pushed_authorization_service
+            .take(scope.id(), client.id, request_uri, Utc::now())
             .await
     }
 
@@ -1119,6 +1405,73 @@ impl ApplicationService {
         Ok(())
     }
 
+    /// The caller's own live sessions. The user is the caller's, never an
+    /// argument, so no permission is involved and none can widen the answer.
+    pub async fn list_own_sessions(
+        &self,
+        identity: Identity,
+        realm_name: String,
+        mut request: PageRequest<SessionFilter, SessionSortField>,
+    ) -> Result<Page<UserSession>, CoreError> {
+        let user_id = Self::own_session_owner(&identity)?;
+        request.filter.active_only = true;
+
+        self.list_user_sessions(identity, realm_name, user_id, request)
+            .await
+    }
+
+    pub async fn revoke_own_session(
+        &self,
+        identity: Identity,
+        realm_name: String,
+        session_id: uuid::Uuid,
+    ) -> Result<(), CoreError> {
+        let user_id = Self::own_session_owner(&identity)?;
+
+        self.revoke_user_session(identity, realm_name, user_id, session_id)
+            .await
+    }
+
+    /// Revokes every live session of the caller except `keep_session_id`, each
+    /// one through `revoke_user_session` so tokens, back-channel logout and the
+    /// audit trail behave as for a single revocation. Returns how many went.
+    pub async fn revoke_other_own_sessions(
+        &self,
+        identity: Identity,
+        realm_name: String,
+        keep_session_id: uuid::Uuid,
+    ) -> Result<u64, CoreError> {
+        let user_id = Self::own_session_owner(&identity)?;
+
+        let sessions = self
+            .user_session_management_service
+            .list_other_sessions(identity.clone(), realm_name.clone(), keep_session_id)
+            .await?;
+
+        let mut revoked = 0;
+        for session in sessions {
+            match self
+                .revoke_user_session(identity.clone(), realm_name.clone(), user_id, session.id)
+                .await
+            {
+                Ok(()) => revoked += 1,
+                // Ended on its own between the listing and the revocation.
+                Err(CoreError::SessionNotFound) => {}
+                Err(error) => return Err(error),
+            }
+        }
+
+        Ok(revoked)
+    }
+
+    fn own_session_owner(identity: &Identity) -> Result<uuid::Uuid, CoreError> {
+        if !identity.is_regular_user() {
+            return Err(CoreError::Forbidden("is not user".to_string()));
+        }
+
+        Ok(identity.id())
+    }
+
     pub async fn run_data_migrations(&self) -> Result<MigrationReport, MigrationError> {
         let ctx = MigrationContext::new(
             self.realm_service.realm_repository.clone(),
@@ -1131,5 +1484,12 @@ impl ApplicationService {
         build_runner(PostgresMigrationRepository::new(self.db.clone()))
             .run(&ctx)
             .await
+    }
+}
+
+fn device_flow_client_error(error: CoreError) -> DeviceFlowError {
+    match error {
+        CoreError::UnauthorizedClient(_) => DeviceFlowError::UnauthorizedClient,
+        _ => DeviceFlowError::InvalidClient,
     }
 }

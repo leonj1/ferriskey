@@ -35,7 +35,6 @@ anyhow = "1.0.97"
 axum = "0.8.8"
 axum-cookie = "0.3.0"
 axum-extra = { version = "0.12.5", features = ["cookie", "typed-header"] }
-axum-macros = "0.5.0"
 axum-server = { version = "0.8.0", features = ["tls-rustls"] }
 base64 = "0.23.1"
 chrono = { version = "0.4.40", features = ["serde"] }
@@ -46,19 +45,19 @@ rustls = { version = "0.23.35" }
 serde = "1.0.228"
 serde_json = "1.0.148"
 thiserror = "2.0.17"
-tokio = { version = "1.48.0", features = ["rt-multi-thread", "macros"] }
-tower-http = { version = "0.7.1", features = ["cors", "trace"] }
+tokio = { version = "1.48.0", features = ["rt-multi-thread", "macros", "sync"] }
+tower-http = { version = "0.7.1", features = ["add-extension", "cors", "timeout", "trace"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.22", features = ["env-filter", "json"] }
-utoipa = { version = "5.4.0", features = ["chrono", "uuid"] }
-utoipa-swagger-ui = { version = "9.0.0", features = ["axum"] }
+utoipa = { version = "6.0.0", features = ["chrono", "uuid"] }
+utoipa-swagger-ui = { version = "10.0.2", features = ["axum"] }
 uuid = { version = "1.19.0", features = ["serde", "v4", "v7"] }
 validator = { version = "0.21.0", features = ["derive"] }
 base32 = "0.5.1"
 axum-prometheus = "0.10.0"
 url = "2.5.4"
-utoipa-scalar = { version = "0.3.0", features = ["axum"] }
-utoipa-redoc = { version = "6.0.0", features = ["axum"] }
+utoipa-scalar = { version = "0.4.0", features = ["axum"] }
+utoipa-redoc = { version = "7.0.0", features = ["axum"] }
 utoipa-rapidoc = { version = "7.0.0", features = ["axum"] }
 webauthn-rs = "0.5.2"
 tracing-opentelemetry = "0.34.0"
@@ -73,14 +72,21 @@ jsonwebtoken = { version = "11.1.0", features = ["aws_lc_rs"] }
 test-context = "*"
 axum-test = "*"
 bcrypt = "0.19.3"
-hmac = "0.12.1"
-sha1 = "0.10.6"
-sha2 = "0.10.9"
+hmac = "0.13.0"
+sha1 = "0.11.0"
+sha2 = "0.11.1"
 cucumber = "0.23.0"
 sea-orm = { version = "1.1.19", features = ["sqlx-postgres"] }
 sqlx = { version = "0.8.6", features = ["runtime-tokio-rustls", "postgres", "migrate"] }
 serde_json = "1.0.148"
 ferriskey-saml = { path = "../libs/ferriskey-saml" }
+ferriskey-security = { path = "../libs/ferriskey-security" }
+p256 = { version = "0.14.0", features = ["ecdsa"] }
+rcgen = { version = "0.14.9", default-features = false, features = ["pem", "crypto", "ring"] }
+der = "0.7.10"
+x509-cert = "0.2.5"
+x509-ocsp = "0.2.1"
+reqwest = { version = "0.13.2", features = ["form"] }
 
 [[test]]
 name = "oidc_bdd"

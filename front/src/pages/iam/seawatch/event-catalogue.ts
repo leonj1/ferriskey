@@ -3,7 +3,7 @@ export { formatRelative, formatTimestamp } from '@/utils/format-date'
 import { translate } from '@/lib/i18n'
 import type { Schemas } from '@/api/api.client'
 
-type SecurityEvent = Schemas.SecurityEvent
+type SecurityEvent = Schemas.Paginated_SecurityEvent['data'][number]
 type SecurityEventType = Schemas.SecurityEventType
 
 export const catalogedEventTypes: Record<SecurityEventType, true> = {
@@ -26,16 +26,30 @@ export const catalogedEventTypes: Record<SecurityEventType, true> = {
   client_deleted: true,
   client_secret_rotated: true,
   client_secret_viewed: true,
+  client_secret_revoked: true,
+  client_secret_expired: true,
   realm_config_changed: true,
   email_not_sent: true,
   email_sent: true,
   client_maintenance_enabled: true,
   client_maintenance_disabled: true,
+  signing_key_rotated: true,
+  signing_key_revoked: true,
+  trust_anchor_created: true,
+  trust_anchor_updated: true,
+  trust_anchor_deleted: true,
+  realm_exported: true,
+  realm_imported: true,
+  identity_provider_mapper_applied: true,
+  identity_provider_mapper_failed: true,
   session_created: true,
   session_revoked: true,
   webhook_delivery_exhausted: true,
   identity_provider_link_removed: true,
   token_exchanged: true,
+  account_selected: true,
+  account_selection_denied: true,
+  device_session_created: true,
   unknown: true,
 }
 
@@ -50,7 +64,12 @@ const authenticationEvents: SecurityEventType[] = [
   'session_created',
   'session_revoked',
   'identity_provider_link_removed',
+  'identity_provider_mapper_applied',
+  'identity_provider_mapper_failed',
   'token_exchanged',
+  'account_selected',
+  'account_selection_denied',
+  'device_session_created',
 ]
 
 const credentialEvents: SecurityEventType[] = [
@@ -74,9 +93,18 @@ const administrationEvents: SecurityEventType[] = [
   'client_deleted',
   'client_secret_rotated',
   'client_secret_viewed',
+  'client_secret_revoked',
+  'client_secret_expired',
   'realm_config_changed',
   'client_maintenance_enabled',
   'client_maintenance_disabled',
+  'signing_key_rotated',
+  'signing_key_revoked',
+  'trust_anchor_created',
+  'trust_anchor_updated',
+  'trust_anchor_deleted',
+  'realm_exported',
+  'realm_imported',
 ]
 
 export const isAuthenticationEvent = (event: SecurityEvent) =>

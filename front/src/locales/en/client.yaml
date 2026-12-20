@@ -232,6 +232,9 @@ settings:
       description_public: 'Rejects authorization requests that carry no S256 code challenge (RFC 7636). The plain method is refused when this is on. Strongly recommended: this client cannot keep a secret safe.'
       required: Required
       optional: Optional
+    par:
+      label: Require pushed authorization requests
+      description: Refuses authorization requests that were not pushed to the PAR endpoint first (RFC 9126). The authorization parameters are then sent to the PAR endpoint instead of the browser URL.
   access:
     title: Access
     description: Addresses this client may be redirected to, and origins it may call from.
@@ -303,6 +306,7 @@ credentials:
   title: Client credentials
   description: What this client presents to prove who it is.
   copy: Copy
+  copy_failed: The value could not be copied. Check the clipboard permission of this site.
   client_id:
     label: Client ID
     description: The unique identifier used to authenticate this client.
@@ -315,7 +319,83 @@ credentials:
     hide_label: Hide client secret
     forbidden: You need the manage-clients permission to reveal this secret. Ask a realm administrator for access.
     failed: The secret could not be revealed. Please try again.
-    rotation_hint: Rotating the secret is not exposed by the administration API yet.
+    rotation_hint: Rotating replaces this secret. Choose how long the current one keeps working so every deployment can switch over. Rotating again ends any earlier previous secret at once.
+  authentication:
+    title: Client authentication
+    description: How this client proves who it is at the token, introspection and revocation endpoints.
+    method:
+      label: Method
+      options:
+        client_secret_basic: Client secret (HTTP Basic)
+        client_secret_post: Client secret (form body)
+        client_secret_jwt: JWT signed with the client secret
+        private_key_jwt: JWT signed with a private key
+        tls_client_auth: Client certificate (CA-issued)
+        self_signed_tls_client_auth: Client certificate (self-signed)
+      hint:
+        client_secret_basic: The client sends its secret. HTTP Basic and the form body are both accepted.
+        client_secret_post: The client sends its secret. HTTP Basic and the form body are both accepted.
+        client_secret_jwt: The client signs a short-lived JWT with its secret (HS256, HS384 or HS512). The secret never travels.
+        private_key_jwt: The client signs a short-lived JWT with its private key. FerrisKey only stores the public keys.
+        tls_client_auth: The client presents a certificate issued by a trust anchor of the realm. Its subject must match the one below.
+        self_signed_tls_client_auth: 'The client presents a self-signed certificate. Its key must be one of the client''s registered keys.'
+    keys:
+      label: Public keys
+      description: A JWKS URL is fetched and cached, and fetched again when an assertion names an unknown key. An inline key set must only hold public keys.
+      uri: JWKS URL
+      inline: Inline JWKS
+      uri_required: Enter the URL where the client publishes its keys.
+      invalid_json: 'The key set must be a JSON object such as { "keys": [ … ] }.'
+    certificates_disabled: Client certificates are not enabled on this server, so these options cannot be selected.
+    certificates_checking: Checking whether this server reads client certificates…
+    certificates_unavailable: Could not check whether this server reads client certificates. The certificate options stay disabled.
+    certificates_retry: Check again
+    subject:
+      label: Certificate subject
+      description: The identity the client certificate must carry.
+      kind_label: Subject type
+      value_label: Subject value
+      required: Enter the subject the certificate must carry.
+      kinds:
+        subject_dn: Subject DN
+        subject_dn_pattern: Subject DN pattern
+        san_dns: DNS name (SAN)
+        san_uri: URI (SAN)
+        san_ip: IP address (SAN)
+        san_email: Email (SAN)
+    bound_tokens:
+      title: Certificate-bound tokens
+      section_description: A public client has no secret to present. Its tokens can still be bound to the certificate it connects with.
+      label: Certificate-bound access tokens
+      description: Bind the access tokens of this client to its certificate, so they are refused without it.
+      console_client: The console signs in through this client and presents no certificate. Binding its tokens would lock every administrator out of the console.
+  rotate:
+    action: Rotate secret
+    title: Rotate the client secret?
+    description: A new secret is generated. Applications still using the current one keep working for the grace period you choose, then stop.
+    grace:
+      label: Keep the current secret working for
+      none: Not at all, replace it now
+      one_hour: 1 hour
+      one_day: 24 hours
+      one_week: 7 days
+      thirty_days: 30 days
+    replaces_previous: The previous secret still in its grace period stops working now, before its expiry.
+    confirm: Rotate
+    cancel: Cancel
+    toast:
+      rotated: Client secret rotated.
+  previous:
+    label: Previous secret
+    description: Still accepted until it expires. It can be revoked before then.
+    expires: Expires {{date}}
+    revoke:
+      action: Revoke now
+      title: Revoke the previous secret?
+      description: Applications still using it will be refused immediately.
+      confirm: Revoke
+    toast:
+      revoked: Previous client secret revoked.
 
 roles:
   title: Client roles

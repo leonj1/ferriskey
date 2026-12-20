@@ -1,4 +1,7 @@
 use crate::identity_provider::IdentityProviderConfig;
+use crate::identity_provider::mapper::UpstreamClaims;
+use chrono::{DateTime, Utc};
+use ferriskey_domain::authentication::value_objects::OpenedSsoSession;
 use ferriskey_domain::common::app_errors::CoreError;
 use serde::{Deserialize, Deserializer, Serialize};
 use utoipa::ToSchema;
@@ -37,6 +40,9 @@ pub struct OAuthProviderConfig {
 
     /// Expected issuer for ID token validation
     pub issuer: Option<String>,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_id: Option<String>,
 }
 
 fn deserialize_scopes<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
@@ -130,12 +136,11 @@ pub struct BrokerLoginInput {
     /// OIDC nonce parameter
     pub nonce: Option<String>,
 
-    /// Existing auth session ID (if initiated from login page)
-    pub auth_session_id: Option<Uuid>,
-
     pub code_challenge: Option<String>,
 
     pub code_challenge_method: Option<String>,
+
+    pub cookie_session_id: Option<Uuid>,
 
     /// Base URL of the API server (e.g., "https://auth.example.com")
     pub base_url: String,
@@ -180,6 +185,8 @@ pub struct BrokerCallbackInput {
     pub ip_address: Option<String>,
 
     pub user_agent: Option<String>,
+
+    pub initiated_session_id: Option<Uuid>,
 }
 
 /// Output from broker callback handling
@@ -201,6 +208,9 @@ pub struct BrokerCallbackOutput {
     pub client_id: String,
 
     pub browser_session_id: Option<Uuid>,
+
+    #[serde(skip)]
+    pub sso_session: Option<OpenedSsoSession>,
 }
 
 /// User info extracted from IdP tokens
@@ -229,9 +239,24 @@ pub struct BrokeredUserInfo {
 
     /// Profile picture URL
     pub picture: Option<String>,
+
+    #[serde(skip)]
+    pub claims: UpstreamClaims,
 }
 
 impl BrokeredUserInfo {
+    pub fn email_verified_claim(claim: &serde_json::Value) -> Option<bool> {
+        match claim {
+            serde_json::Value::Bool(verified) => Some(*verified),
+            serde_json::Value::String(verified) => match verified.trim() {
+                v if v.eq_ignore_ascii_case("true") => Some(true),
+                v if v.eq_ignore_ascii_case("false") => Some(false),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     /// Get the best username to use for account creation
     pub fn get_username(&self, idp_alias: &str) -> String {
         self.preferred_username
@@ -289,6 +314,7 @@ pub struct CreateBrokerAuthSessionRequest {
     pub code_challenge: Option<String>,
     pub code_challenge_method: Option<String>,
     pub auth_session_id: Option<Uuid>,
+    pub expires_at: DateTime<Utc>,
 }
 
 #[cfg(test)]
@@ -320,6 +346,28 @@ mod tests {
     }
 
     #[test]
+    fn email_verified_claim_accepts_booleans_and_their_string_form() {
+        let cases = [
+            (json!(true), Some(true)),
+            (json!(false), Some(false)),
+            (json!("true"), Some(true)),
+            (json!(" TRUE "), Some(true)),
+            (json!("false"), Some(false)),
+            (json!("yes"), None),
+            (json!(1), None),
+            (serde_json::Value::Null, None),
+        ];
+
+        for (claim, expected) in cases {
+            assert_eq!(
+                BrokeredUserInfo::email_verified_claim(&claim),
+                expected,
+                "claim={claim}"
+            );
+        }
+    }
+
+    #[test]
     fn test_brokered_user_info_get_username() {
         let mut info = BrokeredUserInfo {
             subject: "12345".to_string(),
@@ -336,5 +384,28 @@ mod tests {
         // Prefers preferred_username if available
         info.preferred_username = Some("myuser".to_string());
         assert_eq!(info.get_username("google"), "myuser");
+    }
+
+    #[test]
+    fn upstream_claims_are_never_serialized_and_debug_prints_keys_only() {
+        let claims = match json!({"department": "finance-secret", "groups": ["g-secret"]}) {
+            serde_json::Value::Object(map) => UpstreamClaims::new(map),
+            _ => UpstreamClaims::default(),
+        };
+        let info = BrokeredUserInfo {
+            subject: "42".to_string(),
+            claims,
+            ..Default::default()
+        };
+
+        let serialized = serde_json::to_string(&info).unwrap();
+        assert!(!serialized.contains("secret"));
+        assert!(!serialized.contains("department"));
+        let restored: BrokeredUserInfo = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(restored.subject, "42");
+
+        let printed = format!("{info:?}");
+        assert!(printed.contains("department"));
+        assert!(!printed.contains("secret"));
     }
 }

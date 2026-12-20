@@ -13,12 +13,9 @@ type PageType = Schemas.PortalPageType
  * compose twelve pages by hand before their theme could go live. Seeding each
  * page from the matching preset means a new theme is activatable as it stands,
  * and the admin edits from something rather than from nothing.
- *
- * Login takes two presets: the sign-in card carries the credentials form, and
- * `or-continue-with` appends the identity providers block the page requires.
  */
 const PAGE_PRESET_IDS: Record<PageType, string[]> = {
-  login: ['sign-in-card', 'or-continue-with'],
+  login: ['sign-in-card'],
   register: ['register-card'],
   totp: ['totp-card'],
   forgot_password: ['forgot-password-card'],
@@ -31,6 +28,7 @@ const PAGE_PRESET_IDS: Record<PageType, string[]> = {
   device_verify: ['device-verify-card'],
   device_verified: ['device-verified-card'],
   consent: ['consent-card'],
+  account_chooser: ['account-chooser-card'],
 }
 
 export const DEFAULT_PAGE_TYPES = Object.keys(PAGE_PRESET_IDS) as PageType[]

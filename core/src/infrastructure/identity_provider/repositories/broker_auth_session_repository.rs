@@ -1,4 +1,4 @@
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter,
 };
@@ -32,7 +32,7 @@ impl BrokerAuthSessionRepository for PostgresBrokerAuthSessionRepository {
         request: CreateBrokerAuthSessionRequest,
     ) -> Result<BrokerAuthSession, CoreError> {
         let now = Utc::now().fixed_offset();
-        let expires_at = (Utc::now() + chrono::Duration::minutes(10)).fixed_offset();
+        let expires_at = request.expires_at.fixed_offset();
 
         let payload = ActiveModel {
             id: Set(generate_uuid_v7()),
@@ -111,11 +111,15 @@ impl BrokerAuthSessionRepository for PostgresBrokerAuthSessionRepository {
     }
 
     #[instrument(skip(self))]
-    async fn delete_expired(&self) -> Result<u64, CoreError> {
-        let now = Utc::now().fixed_offset();
-
+    async fn delete_expired(&self, before: DateTime<Utc>, limit: u64) -> Result<u64, CoreError> {
+        let oldest = sea_orm::sea_query::Query::select()
+            .column(Column::Id)
+            .from(BrokerAuthSessionEntity)
+            .and_where(Column::ExpiresAt.lt(before.fixed_offset()))
+            .limit(limit)
+            .to_owned();
         let result = BrokerAuthSessionEntity::delete_many()
-            .filter(Column::ExpiresAt.lt(now))
+            .filter(Column::Id.in_subquery(oldest))
             .exec(&self.db)
             .await
             .map_err(|e| {

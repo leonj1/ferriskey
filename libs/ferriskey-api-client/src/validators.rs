@@ -1,5 +1,7 @@
 use ferriskey_core::domain::authentication::entities::AuthProtocol;
+use ferriskey_core::domain::certificate::CertificateSubject;
 use ferriskey_core::domain::client::entities::ClientType;
+use ferriskey_core::domain::client::entities::auth_method::{ClientJwks, TokenEndpointAuthMethod};
 use ferriskey_core::domain::client::entities::saml::{NameIdFormat, SamlAttributeNameFormat};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -43,6 +45,19 @@ pub struct CreateClientValidator {
     pub consent_required: bool,
     #[serde(default = "require_pkce_by_default")]
     pub require_pkce: bool,
+    /// `none` for a public client; `client_secret_basic` by default otherwise.
+    #[serde(default)]
+    pub token_endpoint_auth_method: Option<TokenEndpointAuthMethod>,
+    /// Public keys of a `private_key_jwt` client, as a JWK set.
+    #[serde(default)]
+    pub jwks: Option<ClientJwks>,
+    /// Where a `private_key_jwt` client publishes its JWK set.
+    #[serde(default)]
+    pub jwks_uri: Option<String>,
+    #[serde(default)]
+    pub certificate_subject: Option<CertificateSubject>,
+    #[serde(default)]
+    pub tls_client_certificate_bound_access_tokens: bool,
 }
 
 fn require_pkce_by_default() -> bool {
@@ -72,6 +87,10 @@ pub struct UpdateClientValidator {
     #[serde(default)]
     pub require_pkce: Option<bool>,
 
+    /// Refuse `/auth` requests that were not pushed first (RFC 9126 §6).
+    #[serde(default)]
+    pub require_pushed_authorization_requests: Option<bool>,
+
     #[serde(default)]
     pub access_token_lifetime: Option<i64>,
 
@@ -95,6 +114,27 @@ pub struct UpdateClientValidator {
 
     #[serde(default)]
     pub consent_required: Option<bool>,
+
+    #[serde(default)]
+    pub token_endpoint_auth_method: Option<TokenEndpointAuthMethod>,
+
+    /// Inline JWK set of a `private_key_jwt` client. Absent keeps the current
+    /// value, `null` clears it.
+    #[serde(default, deserialize_with = "deserialize_optional_field")]
+    #[schema(value_type = Option<Object>)]
+    pub jwks: Option<Option<ClientJwks>>,
+
+    /// Absent keeps the current value, `null` clears it.
+    #[serde(default, deserialize_with = "deserialize_optional_field")]
+    #[schema(value_type = Option<String>)]
+    pub jwks_uri: Option<Option<String>>,
+
+    #[serde(default, deserialize_with = "deserialize_optional_field")]
+    #[schema(value_type = Option<CertificateSubject>)]
+    pub certificate_subject: Option<Option<CertificateSubject>>,
+
+    #[serde(default)]
+    pub tls_client_certificate_bound_access_tokens: Option<bool>,
 }
 
 fn deserialize_optional_field<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
